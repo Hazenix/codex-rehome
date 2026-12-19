@@ -347,7 +347,7 @@ function AppContent() {
         aria-label={t("版本与更新")}
         ref={setUpdateFooter}
       >
-        {sessionBuild && <span className="version-shortcut">v{version} · {t("会话迁移版")} R2</span>}
+        {sessionBuild && <span className="version-shortcut">v{version} · {t("会话迁移版")} R3</span>}
       </footer>
     </div>
   );

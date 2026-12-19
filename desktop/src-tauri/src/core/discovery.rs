@@ -26,7 +26,7 @@ pub struct DiscoveryContext {
 }
 
 impl DiscoveryContext {
-    fn from_process_environment() -> Self {
+    pub(crate) fn from_process_environment() -> Self {
         Self {
             codex_home_env: env::var_os("CODEX_HOME").map(PathBuf::from),
             user_profile: env::var_os("USERPROFILE").map(PathBuf::from),

@@ -1,7 +1,7 @@
 use crate::core::{
     backup::managed_backup_root,
     bridge::register_project_with_detected_cli,
-    discovery::discover_codex as core_discover_codex,
+    discovery::{discover_codex as core_discover_codex, resolve_codex_home, DiscoveryContext},
     error::{ErrorCode, RehomeError},
     models::{
         CodexInventory, ContentCounts, CreatePackageReport, CreatePackageRequest,
@@ -482,6 +482,13 @@ pub async fn create_package(
 ) -> Result<Option<CreatedPackage>, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Export, state.support.clone(), move |snapshot| {
+        // Check before asking for a filename. The user can quit Codex without
+        // losing the selection or approving replacement of an existing file.
+        if !selection.include_project_files {
+            let home = resolve_codex_home(None, &DiscoveryContext::from_process_environment())?;
+            snapshot.codex_home = Some(home.clone());
+            ensure_session_export_idle(&home)?;
+        }
         let Some(selected) = app
             .dialog()
             .file()
@@ -499,7 +506,8 @@ pub async fn create_package(
         snapshot.codex_home = Some(inventory.codex_home.clone());
         snapshot.source_os = Some(inventory.source_os);
         let references = if !selection.include_project_files {
-            ensure_codex_desktop_is_closed(&inventory.codex_home)?;
+            // A new session may have opened while the save sheet was up.
+            ensure_session_export_idle(&inventory.codex_home)?;
             Some(selected_project_references(&inventory, &selection)?)
         } else {
             None
@@ -1611,14 +1619,19 @@ mod support_workflow_tests {
     }
 }
 
+const PROFILE_IN_USE: &str =
+    "当前数据目录仍在使用。请完全退出使用该目录的 Codex、ChatGPT 或相关扩展，再重试。";
+
 fn ensure_codex_desktop_is_closed(home: &Path) -> Result<(), RehomeError> {
     if codex_desktop_is_running(home)? {
-        return Err(RehomeError::new(
-            ErrorCode::CodexRunning,
-            "当前数据目录仍在使用。请完全退出使用该目录的 Codex、ChatGPT 或相关扩展，再重试。",
-        ));
+        return Err(RehomeError::new(ErrorCode::CodexRunning, PROFILE_IN_USE));
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_session_export_idle(home: &Path) -> Result<(), RehomeError> {
+    ensure_codex_desktop_is_closed(home)
 }
 
 #[cfg(windows)]
@@ -1722,21 +1735,98 @@ fn matching_process_ids(pattern: &str) -> Result<Option<String>, RehomeError> {
     process_ids(processes.status.code(), &processes.stdout)
 }
 
-// ChatGPT 可以单独运行，不同实例还可能使用独立的 CODEX_HOME。检查实际打开的文件。
+// Only show process names from a known set. Never include file paths, full
+// command lines or arguments in the user-facing list of processes.
 #[cfg(target_os = "macos")]
-fn codex_desktop_is_running(home: &Path) -> Result<bool, RehomeError> {
+fn session_export_blockers(home: &Path, files: &[u8]) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut blockers = Vec::new();
+    let mut pid = None;
+    let mut name = "Codex";
+    let mut reported = false;
+    let mut cwd = false;
+    for field in files.split(|byte| *byte == 0) {
+        // lsof -F0 puts a newline before each process or file descriptor.
+        let field = field.strip_prefix(b"\n").unwrap_or(field);
+        if let Some(id) = field.strip_prefix(b"p") {
+            pid = std::str::from_utf8(id)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok());
+            reported = false;
+            name = "Codex";
+            cwd = false;
+        } else if let Some(command) = field.strip_prefix(b"c") {
+            name = if command.starts_with(b"ChatGPT") {
+                "ChatGPT"
+            } else if command.starts_with(b"codex") {
+                "codex"
+            } else {
+                "Codex"
+            };
+        } else if let Some(fd) = field.strip_prefix(b"f") {
+            cwd = fd == b"cwd";
+        } else if let Some(path) = field.strip_prefix(b"n") {
+            let path = Path::new(OsStr::from_bytes(path));
+            let Ok(relative) = path.strip_prefix(home) else {
+                continue;
+            };
+            // Chrome's ChatGPT helper can keep the plugin executable open
+            // after quitting Codex. Neither plugins nor temp files are part
+            // of conversations-only export. Keep unknown profile files guarded.
+            if reported
+                || cwd
+                || relative.starts_with("plugins/cache")
+                || relative.starts_with("tmp")
+            {
+                continue;
+            }
+            blockers.push(match pid {
+                Some(id) => format!("{name} (PID {id})"),
+                None => name.to_owned(),
+            });
+            reported = true;
+        }
+    }
+    blockers
+}
+
+#[cfg(target_os = "macos")]
+fn codex_open_files() -> Result<Vec<u8>, RehomeError> {
     let Some(pids) = matching_process_ids("(Codex|ChatGPT|codex)([[:space:]-].*)?")? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let home = fs::canonicalize(home).map_err(process_check_error)?;
     let files = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-F0n", "-p", &pids])
+        .args(["-nP", "-F0pcfn", "-p", &pids])
         .output()
         .map_err(process_check_error)?;
     if !files.status.success() || files.stdout.is_empty() {
         return Err(process_check_error("lsof failed"));
     }
-    Ok(uses_codex_home(&home, &files.stdout))
+    Ok(files.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_session_export_idle(home: &Path) -> Result<(), RehomeError> {
+    let home = fs::canonicalize(home).map_err(process_check_error)?;
+    let blockers = session_export_blockers(&home, &codex_open_files()?);
+    if !blockers.is_empty() {
+        return Err(RehomeError::new(
+            ErrorCode::CodexRunning,
+            format!("{PROFILE_IN_USE}\n{}", blockers.join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+// Import and rollback still require the entire target profile to be idle.
+#[cfg(target_os = "macos")]
+fn codex_desktop_is_running(home: &Path) -> Result<bool, RehomeError> {
+    let files = codex_open_files()?;
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let home = fs::canonicalize(home).map_err(process_check_error)?;
+    Ok(uses_codex_home(&home, &files))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1776,6 +1866,26 @@ mod grant_tests {
             home,
             b"p42\0\nf4\0n/test/me/.codex/state_5.sqlite-wal\0\n"
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_export_ignores_plugin_and_temp_handles_but_keeps_real_writers_blocking() {
+        let home = Path::new("/test/me/.codex");
+        let unrelated = b"p11\0cChatGPT for Chrome\0\nfcwd\0n/test/me/.codex/plugins/cache/demo\0\nf1\0n/test/me/.codex/plugins/cache/demo/bin\0\np12\0ccodex\0\nf2\0n/test/me/.codex/tmp/demo\0";
+        assert!(
+            uses_codex_home(home, unrelated),
+            "the import guard remains conservative"
+        );
+        assert!(
+            session_export_blockers(home, unrelated).is_empty(),
+            "unrelated plugin/temp handles must not block session export"
+        );
+        let files = b"p11\0cChatGPT\0\nf1\0n/test/me/.codex/.codex-global-state.sqlite\0\np12\0ccodex\0\nf2\0n/test/me/.codex/state_5.sqlite-wal\0\nf3\0n/test/me/.codex/sessions/example.jsonl\0\np13\0cCodex\0\nf1\0n/test/me/.codex-other/state_5.sqlite\0";
+        assert_eq!(
+            session_export_blockers(home, files),
+            ["ChatGPT (PID 11)", "codex (PID 12)"]
+        );
     }
 
     fn test_project(name: &str, source_path: &str) -> ProjectEntry {

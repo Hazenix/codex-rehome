@@ -6,6 +6,7 @@ import {
   type RefObject,
 } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Bot,
   ChevronDown,
@@ -74,6 +75,7 @@ export default function SendPage({
   const [report, setReport] = useState<CreatePackageReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [profileIssue, setProfileIssue] = useState<string | null>(null);
   const [supportId, setSupportId] = useState<string | null>(null);
 
   const projectGroups = useMemo(() => {
@@ -235,9 +237,15 @@ export default function SendPage({
     setImages(new Set(includeProjectFiles ? inventory.generated_images.map((image) => image.content_id) : []));
   }
 
+  function editSelection() {
+    setProfileIssue(null);
+    setStep("selection");
+  }
+
   async function handleCreate() {
     if (!inventory || !canCreate) return;
     setError(null);
+    setProfileIssue(null);
     setSupportId(null);
     setBusy(true);
     onOperationStart();
@@ -254,14 +262,17 @@ export default function SendPage({
         setReport(created);
       }
     } catch (caught) {
-      setSupportId(supportIdFromError(caught));
       const message = errorMessage(caught);
-      if (
-        typeof caught === "object" &&
-        caught !== null &&
-        "code" in caught &&
-        caught.code === "disk_space_insufficient"
-      ) {
+      // Opening the incident panel scrolls the recovery steps out of view.
+      // A busy profile is recoverable in place, with the same selection.
+      const code = typeof caught === "object" && caught !== null && "code" in caught
+        ? caught.code : null;
+      if (!includeProjectFiles && code === "codex_running") {
+        setProfileIssue(message);
+        return;
+      }
+      setSupportId(supportIdFromError(caught));
+      if (code === "disk_space_insufficient") {
         setError(t(
           "导出空间不足。请检查下方的实际暂存位置和保存位置。勾选项目会带走项目文件，减少对话数量不一定能缩小包；可改存到空间充足、且不在所选项目内的文件夹。\n{message}",
           { message },
@@ -322,6 +333,8 @@ export default function SendPage({
       setError(errorMessage(caught));
     }
   }
+  const profileBusy = profileIssue?.startsWith("当前数据目录仍在使用。");
+  const processes = profileBusy ? profileIssue?.split("\n")[1] : null;
   const summary = t(
     "{projects} 个项目 · {conversations} 个对话 · {skills} 个 Skills",
     {
@@ -406,19 +419,39 @@ export default function SendPage({
     <div className="page send-page">
       <StepBar
         label={t(step === "selection" ? "导出 · 1 / 3" : "导出 · 2 / 3")}
-        onBack={() => (step === "review" ? setStep("selection") : onHome())}
+        onBack={() => (step === "review" ? editSelection() : onHome())}
       />
       <header className="page-header">
         <h1 ref={headingRef} tabIndex={-1}>
           {t(step === "selection" ? "带走哪些内容？" : "确认要带走的内容")}
         </h1>
-        <p className="page-description">
-          {t(
-            step === "selection"
-              ? "选好项目和对话，其他内容按需带走。"
-              : "确认后，选择迁移包的保存位置。",
-          )}
-        </p>
+        {profileIssue ? (
+          <div id="session-export-notice" className="inline-state status-warning export-activity" role="alert">
+            <AlertTriangle aria-hidden="true" />
+            <div>
+              <strong>{t(profileBusy ? "当前数据目录仍在使用。" : "暂时无法确认数据目录是否空闲。")}</strong>
+              {processes && <p>{t("正在使用此目录的进程")} {processes}</p>}
+              {profileBusy ? (
+                <p>{t(inventory?.source_os === "macos"
+                  ? "保存工作后，用 ⌘Q 完全退出正在使用此目录的 Codex 或 ChatGPT，并关闭相关终端会话和编辑器扩展。"
+                  : "保存工作后，完全退出正在使用此目录的 Codex、ChatGPT 和相关扩展。")}</p>
+              ) : (
+                <p>{profileIssue}</p>
+              )}
+              <p>{t("已保留你的选择。请保持 ReHome 打开，准备好后点击「重新检查并导出」。")}</p>
+            </div>
+          </div>
+        ) : (
+          <p className="page-description">
+            {t(
+              step === "selection"
+                ? "选好项目和对话，其他内容按需带走。"
+                : includeProjectFiles
+                  ? "确认后，选择迁移包的保存位置。"
+                  : "导出前请保存工作，完全退出使用此数据目录的 Codex、ChatGPT 和相关扩展。",
+            )}
+          </p>
+        )}
       </header>
       {unsupportedCount > 0 && (
         <p className="inline-state status-warning" role="status">
@@ -711,18 +744,18 @@ export default function SendPage({
           <div className="footer-buttons">
             <button
               className="secondary-button"
-              onClick={() => setStep("selection")}
+              onClick={editSelection}
             >
               {t("修改选择")}
             </button>
             <button
               className="command-button"
               disabled={!canCreate}
-              aria-describedby={dependencyBlockReason ? "export-blocked-reason" : undefined}
+              aria-describedby={profileIssue ? "session-export-notice" : dependencyBlockReason ? "export-blocked-reason" : undefined}
               onClick={() => void handleCreate()}
             >
               <PackagePlus aria-hidden="true" />
-              {t("选择保存位置并创建")}
+              {t(profileIssue ? "重新检查并导出" : "选择保存位置并创建")}
             </button>
           </div>
         )}

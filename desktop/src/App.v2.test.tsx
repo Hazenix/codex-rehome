@@ -231,6 +231,51 @@ describe("V2 utility safeguards", () => {
     },
   );
 
+  it("keeps the codex_running reason in view and retries the same selection without opening support", async () => {
+    const user = userEvent.setup();
+    api.discoverCodex.mockResolvedValue({ ...inventory, source_os: "macos" });
+    api.createPackage.mockRejectedValueOnce({
+      code: "codex_running",
+      message: "当前数据目录仍在使用。请完全退出使用该目录的 Codex、ChatGPT 或相关扩展，再重试。\nChatGPT (PID 42)",
+      support_id: "incident",
+    }).mockResolvedValueOnce(null);
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "前往导出" }));
+    await user.click(screen.getByRole("checkbox", { name: /只迁移会话/ }));
+    await user.click(screen.getByRole("checkbox", { name: "全选迁移内容" }));
+    await user.click(screen.getByRole("button", { name: "继续" }));
+    await user.click(screen.getByRole("button", { name: "选择保存位置并创建" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前数据目录仍在使用");
+    expect(api.prepareSupport).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "复制给 Codex" })).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("⌘Q");
+    expect(screen.getByRole("alert")).toHaveTextContent("ChatGPT (PID 42)");
+    await user.click(screen.getByRole("button", { name: "重新检查并导出" }));
+    expect(api.createPackage).toHaveBeenCalledTimes(2);
+    expect(api.createPackage.mock.calls[1][0]).toEqual(api.createPackage.mock.calls[0][0]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("distinguishes a failed codex_running check from a confirmed busy profile", async () => {
+    const user = userEvent.setup();
+    api.createPackage.mockRejectedValueOnce({
+      code: "codex_running", message: "无法确认 Codex 数据目录是否空闲。lsof failed",
+      support_id: "incident",
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "前往导出" }));
+    await user.click(screen.getByRole("checkbox", { name: /只迁移会话/ }));
+    await user.click(screen.getByRole("checkbox", { name: "全选迁移内容" }));
+    await user.click(screen.getByRole("button", { name: "继续" }));
+    await user.click(screen.getByRole("button", { name: "选择保存位置并创建" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("lsof failed");
+    expect(alert).not.toHaveTextContent("当前数据目录仍在使用");
+    await user.click(screen.getByRole("button", { name: "修改选择" }));
+    expect(screen.getByRole("checkbox", { name: "全选迁移内容" })).toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it.each(["export", "restore"])(
     "keeps the automatic %s failure solution in view instead of focusing the old heading",
     async (kind) => {

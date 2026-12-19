@@ -22,7 +22,9 @@ Choose **Conversations only** on export and select the chats to carry. The resul
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Use the desktop build from this branch. The **Conversation migration edition R2** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+Use the desktop build from this branch. The **Conversation migration edition R3** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+
+For conversations-only exports, ReHome checks the profile before the save dialog and again before packaging. If you see `codex_running`, leave ReHome open and save your work. On macOS, press ⌘Q to quit Codex or ChatGPT if using this profile. Close related terminal sessions and editor extensions, then click **Check again and export**. Closing a window can leave background processes running. If the check itself fails, ReHome shows the underlying error.
 
 After a revert, Codex may split one conversation across several files. R2 merges the visible history of each branch. Keep the original data if ReHome still reports missing source records or a dependency cycle. Developers can run `python3 scripts/native-migration-smoke.py run-segments` to test reverts, forks, compressed records and continuation after import.
 
