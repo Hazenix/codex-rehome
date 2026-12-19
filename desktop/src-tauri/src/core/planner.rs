@@ -128,7 +128,7 @@ pub fn build_restore_plan_with_options(
     let mut sessions = Vec::new();
     let mut deferred_conversations = Vec::new();
     let mut deferred_ids = HashSet::new();
-    let mut rewrites = BTreeMap::new();
+    let mut rewrites = RewriteMap::new();
     let mut consumed = HashSet::new();
     let mut project_targets = HashMap::new();
     let directory_names = project_directory_names(&package.manifest.projects, target.target_os);
@@ -250,7 +250,7 @@ pub fn build_restore_plan_with_options(
     } else {
         None
     };
-    let metadata_check = SessionMetadataCheck::open(&verified, thread_database.as_deref())?;
+    let batch = PlanningMetadata::open(&verified, thread_database.as_deref(), &target.codex_home)?;
     for id in order {
         let conversation = by_id[&id];
         if let Some(parent) = lineage[&id].filter(|parent| deferred_ids.contains(parent)) {
@@ -328,7 +328,11 @@ pub fn build_restore_plan_with_options(
                 from: parent.to_string(),
                 to: to.to_string(),
             });
-            let parent_rewrites = rewrites.values().cloned().collect::<Vec<_>>();
+            let parent_rewrites = rewrites
+                .values()
+                .filter(|rewrite| rewrite.package_source == parent_conversation.archive_path)
+                .cloned()
+                .collect::<Vec<_>>();
             let ordinal = base["end_ordinal_exclusive"]
                 .as_u64()
                 .expect("validated cutoff");
@@ -377,7 +381,7 @@ pub fn build_restore_plan_with_options(
             &project_targets,
             None,
             &destination,
-            &target.codex_home,
+            &batch,
         )?;
         base_rewrites.extend(lineage_rewrites.iter().cloned());
         let base_hash =
@@ -402,7 +406,7 @@ pub fn build_restore_plan_with_options(
                 TargetState::File(hash) => !session_matches(&existing_target, hash, &base_hash)?,
                 TargetState::Other => true,
             }
-            || metadata_check.has_conflict(id, id, &base_rewrites)?;
+            || batch.has_conflict(id, id, &base_rewrites)?;
         if conflicts && options.defer_conflicting_conversations {
             deferred_ids.insert(id);
             deferred_conversations.push(super::models::DeferredConversation {
@@ -477,7 +481,7 @@ pub fn build_restore_plan_with_options(
                 &target.codex_home,
                 target.target_os,
                 &lineage_rewrites,
-                &metadata_check,
+                &batch,
             )?,
         };
         mapped_ids.insert(source_task_id, target_task_id);
@@ -519,7 +523,7 @@ pub fn build_restore_plan_with_options(
         consumed.insert(conversation.archive_path.clone());
     }
 
-    drop(metadata_check);
+    drop(batch);
     for source in [SESSION_INDEX_SOURCE, THREAD_METADATA_SOURCE, HISTORY_SOURCE] {
         if payloads.contains_key(source) {
             consumed.insert(source.to_owned());
@@ -1167,51 +1171,89 @@ fn target_path_text(path: &Path) -> Result<&str, RehomeError> {
     })
 }
 
-/// One read-only connection and one keyed lookup per batch, including candidate copies.
+// Index each metadata stream once: re-parsing every thread and the entire
+// session index for every fork is quadratic on a multi-thousand-chat import.
 #[derive(Default)]
-struct SessionMetadataCheck {
+struct PlanningMetadata {
     database: Option<Connection>,
     rows: HashMap<String, serde_json::Value>,
+    paths: HashMap<&'static str, HashMap<Uuid, MetadataPaths>>,
+    attachment_rewrites: HashMap<Uuid, Vec<ReferenceRewrite>>,
 }
 
-impl SessionMetadataCheck {
-    fn open(verified: &VerifiedPackage, database: Option<&Path>) -> Result<Self, RehomeError> {
-        let (Some(path), Some(bytes)) = (
-            database,
-            verified.planning_payloads.get(THREAD_METADATA_SOURCE),
-        ) else {
-            return Ok(Self::default());
-        };
-        if verified.preview.manifest.mode != PackageMode::SessionsOnly {
-            return Ok(Self::default());
-        }
-        let mut rows = HashMap::new();
-        for value in metadata_rows(bytes, THREAD_METADATA_SOURCE)? {
-            if value.get(projects::DESCRIPTOR).is_none()
-                && value.get(attachments::DESCRIPTOR).is_none()
-            {
+#[derive(Default)]
+struct MetadataPaths {
+    projects: BTreeSet<String>,
+    rollouts: BTreeSet<String>,
+}
+
+impl PlanningMetadata {
+    fn open(
+        verified: &VerifiedPackage,
+        database: Option<&Path>,
+        home: &Path,
+    ) -> Result<Self, RehomeError> {
+        let mut batch = Self::default();
+        for source in [SESSION_INDEX_SOURCE, THREAD_METADATA_SOURCE] {
+            let Some(bytes) = verified.planning_payloads.get(source) else {
                 continue;
-            }
-            let id = metadata_id(&value).ok_or_else(|| {
-                package_invalid("thread metadata row is missing its conversation ID")
-            })?;
-            if rows.insert(id.to_owned(), value).is_some() {
-                return Err(package_invalid(
-                    "thread metadata contains duplicate conversation IDs",
-                ));
+            };
+            for value in metadata_rows(bytes, source)? {
+                if let Some(id) = metadata_id(&value).and_then(|id| id.parse::<Uuid>().ok()) {
+                    let paths = batch
+                        .paths
+                        .entry(source)
+                        .or_default()
+                        .entry(id)
+                        .or_default();
+                    collect_metadata_project_paths(&value, &mut paths.projects);
+                    if let Some(path) = value
+                        .get("rollout_path")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        paths.rollouts.insert(path.to_owned());
+                    }
+                }
+                if source == THREAD_METADATA_SOURCE
+                    && verified.preview.manifest.mode == PackageMode::SessionsOnly
+                    && (value.get(projects::DESCRIPTOR).is_some()
+                        || value.get(attachments::DESCRIPTOR).is_some())
+                {
+                    let id = metadata_id(&value).ok_or_else(|| {
+                        package_invalid("thread metadata row is missing its conversation ID")
+                    })?;
+                    if batch.rows.insert(id.to_owned(), value).is_some() {
+                        return Err(package_invalid(
+                            "thread metadata contains duplicate conversation IDs",
+                        ));
+                    }
+                }
             }
         }
-        if rows.is_empty() {
-            return Ok(Self::default());
+        if let Some(bytes) = verified.planning_payloads.get(attachments::SOURCE) {
+            let files = attachments::parse(bytes)?;
+            for chat in &verified.preview.manifest.conversations {
+                let changes = attachments::rewrites(&files, chat, home)?;
+                if !changes.is_empty() {
+                    batch.attachment_rewrites.insert(chat.task_id, changes);
+                }
+            }
         }
-        bridge::reject_hard_linked_sqlite(path)?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
-            |error| restore_failed(format!("could not inspect target thread metadata: {error}")),
-        )?;
-        Ok(Self {
-            database: Some(db),
-            rows,
-        })
+        if let Some(path) = database.filter(|_| !batch.rows.is_empty()) {
+            bridge::reject_hard_linked_sqlite(path)?;
+            batch.database = Some(
+                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+                    |error| {
+                        restore_failed(format!("could not inspect target thread metadata: {error}"))
+                    },
+                )?,
+            );
+        }
+        Ok(batch)
+    }
+
+    fn paths_for(&self, source: &str, id: Uuid) -> Option<&MetadataPaths> {
+        self.paths.get(source)?.get(&id)
     }
 
     fn has_conflict(
@@ -1255,7 +1297,7 @@ fn plan_branch_session(
     codex_home: &Path,
     target_os: SourceOs,
     lineage_rewrites: &[ReferenceRewrite],
-    metadata_check: &SessionMetadataCheck,
+    batch: &PlanningMetadata,
 ) -> Result<SessionDecision, RehomeError> {
     let title = format!("{} · ReHome", conversation.title);
     for attempt in 0_u32.. {
@@ -1275,10 +1317,10 @@ fn plan_branch_session(
             project_targets,
             Some((candidate, &title)),
             &candidate_target,
-            codex_home,
+            batch,
         )?;
         candidate_rewrites.extend_from_slice(lineage_rewrites);
-        if metadata_check.has_conflict(conversation.task_id, candidate, &candidate_rewrites)? {
+        if batch.has_conflict(conversation.task_id, candidate, &candidate_rewrites)? {
             continue;
         }
         let expected_hash = rewritten_content_hash(
@@ -1339,7 +1381,7 @@ fn conversation_rewrites(
     project_targets: &HashMap<Uuid, PathBuf>,
     branch: Option<(Uuid, &str)>,
     target_session: &Path,
-    target_codex_home: &Path,
+    batch: &PlanningMetadata,
 ) -> Result<Vec<ReferenceRewrite>, RehomeError> {
     let payloads = &verified.payloads;
     let planning_payloads = &verified.planning_payloads;
@@ -1357,18 +1399,19 @@ fn conversation_rewrites(
         &mut rewrites,
         payloads,
         planning_payloads,
+        batch,
         conversation,
         projects,
         project_targets,
     )?;
     add_session_path_rewrites(
         &mut rewrites,
-        planning_payloads,
+        batch,
         conversation.task_id,
         &super::rollout::logical_path(target_session),
     )?;
-    if let Some(bytes) = planning_payloads.get(crate::core::attachments::SOURCE) {
-        for rewrite in crate::core::attachments::rewrites(bytes, conversation, target_codex_home)? {
+    if let Some(changes) = batch.attachment_rewrites.get(&conversation.task_id) {
+        for rewrite in changes.iter().cloned() {
             insert_rewrite(
                 &mut rewrites,
                 rewrite.source_task_id,
@@ -2169,6 +2212,7 @@ fn add_project_path_rewrites(
     rewrites: &mut RewriteMap,
     payloads: &BTreeMap<String, VerifiedPayload>,
     planning_payloads: &BTreeMap<String, Vec<u8>>,
+    batch: &PlanningMetadata,
     conversation: &crate::core::models::ConversationEntry,
     projects: &[crate::core::models::ProjectEntry],
     project_targets: &HashMap<Uuid, PathBuf>,
@@ -2224,7 +2268,10 @@ fn add_project_path_rewrites(
         let metadata_paths = if source == conversation.archive_path {
             session_project_paths(bytes, &source)?
         } else {
-            metadata_project_paths(bytes, &source, conversation.task_id)?
+            batch
+                .paths_for(&source, conversation.task_id)
+                .map(|paths| paths.projects.iter().cloned().collect())
+                .unwrap_or_default()
         };
         for source_path in metadata_paths {
             for source_path in windows_source_path_variants(&source_path) {
@@ -2272,17 +2319,17 @@ fn add_project_path_rewrites(
 
 fn add_session_path_rewrites(
     rewrites: &mut RewriteMap,
-    planning_payloads: &BTreeMap<String, Vec<u8>>,
+    batch: &PlanningMetadata,
     source_task_id: Uuid,
     target_session: &Path,
 ) -> Result<(), RehomeError> {
     let target = target_path_text(target_session)?.to_owned();
     for source in [SESSION_INDEX_SOURCE, THREAD_METADATA_SOURCE] {
-        let Some(bytes) = planning_payloads.get(source) else {
+        let Some(paths) = batch.paths_for(source, source_task_id) else {
             continue;
         };
-        for source_rollout in metadata_rollout_paths(bytes, source, source_task_id)? {
-            for source_path in windows_source_path_variants(&source_rollout) {
+        for source_rollout in &paths.rollouts {
+            for source_path in windows_source_path_variants(source_rollout) {
                 insert_rewrite(
                     rewrites,
                     source_task_id,
@@ -2330,42 +2377,6 @@ fn windows_source_path_variants(path: &str) -> Vec<String> {
 fn is_windows_drive_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
-}
-
-fn metadata_rollout_paths(
-    bytes: &[u8],
-    source: &str,
-    source_task_id: Uuid,
-) -> Result<Vec<String>, RehomeError> {
-    let values = metadata_rows(bytes, source)?;
-    let source_task_id = source_task_id.to_string();
-    Ok(values
-        .iter()
-        .filter(|value| metadata_id(value) == Some(source_task_id.as_str()))
-        .filter_map(|value| {
-            value
-                .as_object()
-                .and_then(|object| object.get("rollout_path"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect())
-}
-
-fn metadata_project_paths(
-    bytes: &[u8],
-    source: &str,
-    source_task_id: Uuid,
-) -> Result<Vec<String>, RehomeError> {
-    let source_task_id = source_task_id.to_string();
-    let mut paths = BTreeSet::new();
-    for value in metadata_rows(bytes, source)?
-        .iter()
-        .filter(|value| metadata_id(value) == Some(source_task_id.as_str()))
-    {
-        collect_metadata_project_paths(value, &mut paths);
-    }
-    Ok(paths.into_iter().collect())
 }
 
 fn session_project_paths(bytes: &[u8], source: &str) -> Result<Vec<String>, RehomeError> {

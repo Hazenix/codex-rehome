@@ -328,13 +328,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<AttachmentManifest, RehomeError> {
 }
 
 pub(crate) fn rewrites(
-    bytes: &[u8],
+    manifest: &AttachmentManifest,
     conversation: &ConversationEntry,
     home: &Path,
 ) -> Result<Vec<ReferenceRewrite>, RehomeError> {
-    parse(bytes)?
+    manifest
         .files
-        .into_iter()
+        .iter()
         .filter(|file| file.thread_id == conversation.task_id)
         .map(|file| {
             let target = home.join(file.archive_path.strip_prefix("codex/").unwrap());
@@ -342,7 +342,7 @@ pub(crate) fn rewrites(
                 source_task_id: conversation.task_id,
                 package_source: conversation.archive_path.clone(),
                 kind: ReferenceRewriteKind::AttachmentPath,
-                from: file.source_path,
+                from: file.source_path.clone(),
                 to: target
                     .to_str()
                     .ok_or_else(|| invalid("target attachment path is not UTF-8"))?

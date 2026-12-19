@@ -227,19 +227,22 @@ fn rewrite_stream(
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut line = Vec::new();
     let mut first = true;
-    let changes = rewrites
+    // Filter once per rollout, not once per record in the transcript.
+    let scoped: Vec<_> = rewrites
         .iter()
-        .any(|rewrite| rewrite.package_source == source);
+        .filter(|rewrite| rewrite.package_source == source)
+        .cloned()
+        .collect();
     while read_record(&mut reader, &mut line)? {
         let mut bytes = line.as_slice();
         if first {
             bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
             first = false;
         }
-        if changes {
+        if !scoped.is_empty() {
             // The existing scoped metadata transform remains authoritative. Its
             // allocation is now bounded to this record instead of the transcript.
-            let rewritten = rewrite_jsonl_payload(bytes, rewrites, source)?;
+            let rewritten = rewrite_jsonl_payload(bytes, &scoped, source)?;
             writer.write_all(&rewritten).map_err(io_error)?;
         } else {
             writer.write_all(bytes).map_err(io_error)?;

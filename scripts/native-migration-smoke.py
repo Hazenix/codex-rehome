@@ -43,6 +43,8 @@ NAMES = dict(first="Manual first", second="Manual second", pinned="Pinned sample
 PROJECTS = {"source": "code", "target": "already-cloned"}
 SOURCE_NOTE = "源端追加"
 TARGET_NOTE = "目标端追加"
+FORK_NOTE = "Only the fork retains this turn"
+REVERTED = "Reverted turn must stay out of the package"
 UPDATED_TITLE = "只改标题，保留原消息"
 
 
@@ -171,9 +173,21 @@ def client(root, side):
                     server.shutdown()
 
 
-def setup(root):
+def revert_last(api, thread_id):
+    turns = api.call("thread/turns/list", threadId=thread_id, sortDirection="asc")["data"]
+    api.call("thread/revert", threadId=thread_id, beforeTurnId=turns[-1]["id"])
+
+
+def fork_prompts(ids):
+    prefix = [NAMES["second"]]
+    if ids.get("segmented"):
+        prefix.append(FORK_NOTE)
+    return prefix + [NAMES["fork"]]
+
+
+def setup(root, segmented=False):
     root.mkdir(mode=0o700)
-    ids = {}
+    ids = {"segmented": segmented}
     for side, folder in PROJECTS.items():
         codex = root / side / ".codex"
         codex.mkdir(parents=True)
@@ -199,6 +213,16 @@ def setup(root):
                                       historyMode="paginated", **options)
                 ids[key] = result["thread"]["id"]
                 api.turn(ids[key], NAMES[key], picture if key == "pinned" else None)
+                if segmented and key in ("second", "pinned", "fork"):
+                    api.turn(ids[key], REVERTED)
+                    revert_last(api, ids[key])
+                    if key == "second":
+                        api.turn(ids[key], FORK_NOTE)
+                    if key == "fork":
+                        # 分叉后原会话再次撤回。两条可见历史有不同的截止位置。
+                        revert_last(api, ids["second"])
+                        check("源端撤回后", read_dialogue(api, ids["second"])[0], [NAMES["second"]])
+                        check("分叉保留旧记录", read_dialogue(api, ids[key])[0], fork_prompts(ids))
                 api.call("thread/name/set", threadId=ids[key], name=NAMES[key])
                 if key == "pinned":
                     api.call("thread/attachment/add", threadId=ids[key], attachmentType="image",
@@ -267,7 +291,7 @@ def continue_second(root, side, ids, note):
     with client(root, side) as api:
         check("重启后的续聊", read_dialogue(api, thread_id), (expected, []))
         check("重启后的分支", read_dialogue(api, ids["fork"]),
-              ([NAMES["second"], NAMES["fork"]], []))
+              (fork_prompts(ids), []))
 
 
 def verify(root, ids, copies):
@@ -312,7 +336,7 @@ def verify(root, ids, copies):
             if key == "fork":
                 parent = copies[ids["second"]] if copied else ids["second"]
                 check("分支来源", thread["forkedFromId"], parent)
-                expected.insert(0, NAMES["second"])
+                expected = fork_prompts(ids)
             prompts, images = read_dialogue(api, thread_id)
             if key == "second" and (copies or len(prompts) == 2):
                 expected.append(SOURCE_NOTE if copied else TARGET_NOTE)
@@ -361,7 +385,7 @@ def change_metadata(root, ids, changed):
     verify_metadata(root, ids, "source", changed)
 
 
-def run_rehearsal():
+def run_rehearsal(segmented):
     repository = Path(__file__).resolve().parents[1]
     # macOS 默认临时目录可能经过 /var 软链接，使用项目中独立的物理目录。
     scratch = repository / "desktop/src-tauri/target"
@@ -379,7 +403,7 @@ def run_rehearsal():
                        "--test", "session_migration_native_test", test, "--", "--ignored", "--exact"]
             subprocess.run(command, env=env, cwd=repository, check=True)
 
-        native("setup")
+        native("setup-segments" if segmented else "setup")
         migrate("migrate_new_codex_state_into_an_existing_personal_project")
         native("verify")
         native("advance")
@@ -394,16 +418,16 @@ def run_rehearsal():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("run", "setup", "verify", "advance", "verify-copies",
+    parser.add_argument("action", choices=("run", "run-segments", "setup", "setup-segments", "verify", "advance", "verify-copies",
                                            "change-metadata", "verify-metadata",
                                            "reset-metadata", "verify-reset"))
     parser.add_argument("root", nargs="?", type=Path, default=os.getenv("REHOME_NATIVE_FIXTURE"),
                         help="临时测试目录绝对路径，默认读取 REHOME_NATIVE_FIXTURE")
     args = parser.parse_args()
-    if args.action == "run":
+    if args.action in ("run", "run-segments"):
         if args.root:
             parser.error("run 自动创建隔离目录，请不要传入已有路径或设置 REHOME_NATIVE_FIXTURE")
-        run_rehearsal()
+        run_rehearsal(args.action == "run-segments")
         return
     if not args.root:
         parser.error("请指定测试目录或设置 REHOME_NATIVE_FIXTURE")
@@ -411,8 +435,8 @@ def main():
     if (not args.root.is_absolute() or args.root.is_symlink()
             or Path(tempfile.gettempdir()).resolve() not in root.parents):
         parser.error("请传入系统临时目录下的绝对路径")
-    if args.action == "setup":
-        setup(root)
+    if args.action in ("setup", "setup-segments"):
+        setup(root, args.action == "setup-segments")
     else:
         ids = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
         if args.action == "advance":

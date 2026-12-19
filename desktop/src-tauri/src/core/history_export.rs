@@ -3,6 +3,7 @@ use super::{
     discovery::StateDatabaseSnapshot,
     error::{ErrorCode, RehomeError},
     models::ConversationEntry,
+    segments::{Layouts, Span},
     session::session_metadata_from_value,
     session_stream::{visit_jsonl, MAX_RECORD_BYTES},
 };
@@ -10,7 +11,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -110,10 +111,20 @@ pub(super) fn requires_projection(record: &Value) -> bool {
 }
 
 /// Stage only projections belonging to selected paginated conversations, including archives.
-pub(crate) fn stage(
+#[cfg(test)]
+fn stage(
     home: &Path,
     staging: &Path,
     chats: &[ConversationEntry],
+) -> Result<Option<String>, RehomeError> {
+    stage_with_layouts(home, staging, chats, &Layouts::new())
+}
+
+pub(super) fn stage_with_layouts(
+    home: &Path,
+    staging: &Path,
+    chats: &[ConversationEntry],
+    layouts: &Layouts,
 ) -> Result<Option<String>, RehomeError> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
@@ -185,32 +196,41 @@ pub(crate) fn stage(
         record_bytes: 0,
     };
     for chat in selected {
-        validate_projection(&db, &chat)?;
-        for &(table, required) in TABLES {
-            let mut columns = required.to_vec();
-            if table == "thread_turns" && has_client_turn_id {
-                columns.push("client_turn_id");
+        let mut interrupted = BTreeMap::new();
+        if let Some(layout) = layouts.get(&chat.id) {
+            for span in &layout.spans {
+                write_rows(
+                    &db,
+                    &mut writer,
+                    chat.id,
+                    Some(span),
+                    has_client_turn_id,
+                    &mut interrupted,
+                )?;
             }
-            let query = format!(
-                "SELECT {} FROM {table} WHERE thread_id=?1 ORDER BY rowid",
-                columns.join(",")
-            );
-            let mut statement = db.prepare(&query).map_err(invalid)?;
-            let mut rows = statement.query([chat.id.to_string()]).map_err(invalid)?;
-            while let Some(row) = rows.next().map_err(invalid)? {
-                let mut values = Map::new();
-                for (index, column) in columns.iter().enumerate() {
-                    values.insert(
-                        (*column).to_owned(),
-                        sql_value(row.get_ref(index).map_err(invalid)?)?,
-                    );
-                }
-                let record =
-                    json!({"table":table,"thread_id":chat.id.to_string(),"columns":values});
-                writer.record_bytes = 0;
-                serde_json::to_writer(&mut writer, &record).map_err(invalid)?;
-                writer.write_all(b"\n").map_err(invalid)?;
+            for turn in interrupted.into_values() {
+                writer.record("thread_turns", chat.id, &Value::Object(turn))?;
             }
+            let bytes = fs::metadata(&chat.rollout_path).map_err(invalid)?.len();
+            writer.record(
+                "thread_history_projection_state",
+                chat.id,
+                &json!({
+                    "thread_id": chat.id,
+                    "next_rollout_byte_offset": bytes,
+                    "next_rollout_ordinal": layout.next,
+                }),
+            )?;
+        } else {
+            validate_projection(&db, &chat)?;
+            write_rows(
+                &db,
+                &mut writer,
+                chat.id,
+                None,
+                has_client_turn_id,
+                &mut interrupted,
+            )?;
         }
     }
     writer.flush().map_err(invalid)?;
@@ -219,6 +239,191 @@ pub(crate) fn stage(
     output.as_file().sync_all().map_err(invalid)?;
     output.persist_noclobber(&destination).map_err(invalid)?;
     Ok(Some(hash))
+}
+
+fn validate_span(db: &Connection, span: &Span) -> Result<u64, RehomeError> {
+    let projection: Option<(u64, u64)> = db
+        .query_row(
+            "SELECT next_rollout_byte_offset, next_rollout_ordinal
+             FROM thread_history_projection_state WHERE thread_id=?1",
+            [span.id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(invalid)?;
+    let Some((bytes, end)) = projection else {
+        return Err(invalid(format!(
+            "projection is missing for rollout {}",
+            span.id
+        )));
+    };
+    if bytes < span.bytes
+        || end < span.end
+        || (span.complete && (bytes != span.bytes || end != span.end))
+    {
+        return Err(invalid(format!(
+            "projection is incomplete for rollout {}",
+            span.id
+        )));
+    }
+    Ok(end)
+}
+
+// A child may fork in the middle of a turn. Its own abort has the same turn
+// ID but a different ending. Retain the inherited start, never the parent's
+// later reply/error. Without an explicit abort, the last visible record is
+// the end of the interrupted turn in this branch.
+fn merge_turn(
+    db: &Connection,
+    part: &Span,
+    values: &mut Map<String, Value>,
+    truncated: bool,
+    interrupted: &mut BTreeMap<String, Map<String, Value>>,
+) -> Result<(), RehomeError> {
+    let turn_id = values["turn_id"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid turn ID"))?
+        .to_owned();
+    if truncated {
+        for key in [
+            "completed_at",
+            "duration_ms",
+            "error_json",
+            "final_agent_item_id",
+            "rollout_end_byte_offset",
+        ] {
+            values.insert(key.into(), Value::Null);
+        }
+        values.insert("status".into(), "interrupted".into());
+        if let Some(first) = values["first_user_item_id"].as_str() {
+            let visible: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_items
+                     WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3
+                       AND rollout_ordinal>=?4 AND rollout_ordinal<?5)",
+                    (part.id.to_string(), &turn_id, first, part.first, part.end),
+                    |row| row.get(0),
+                )
+                .map_err(invalid)?;
+            if !visible {
+                values.insert("first_user_item_id".into(), Value::Null);
+            }
+        }
+    }
+    if let Some(mut start) = interrupted.remove(&turn_id) {
+        for key in [
+            "rollout_ordinal",
+            "rollout_byte_offset",
+            "started_at",
+            "first_user_item_id",
+            "root_turn_id",
+            "client_turn_id",
+        ] {
+            if let Some(value) = start.remove(key).filter(|value| !value.is_null()) {
+                values.insert(key.into(), value);
+            }
+        }
+    }
+    if truncated {
+        interrupted.insert(turn_id, std::mem::take(values));
+    }
+    Ok(())
+}
+
+fn write_rows(
+    db: &Connection,
+    writer: &mut HistoryWriter,
+    owner: Uuid,
+    span: Option<&Span>,
+    has_client_turn_id: bool,
+    interrupted: &mut BTreeMap<String, Map<String, Value>>,
+) -> Result<(), RehomeError> {
+    let projection_end = span.map(|part| validate_span(db, part)).transpose()?;
+    let source = span.map_or(owner, |part| part.id);
+    for &(table, required) in TABLES {
+        if span.is_some() && table == "thread_history_projection_state" {
+            continue;
+        }
+        let mut columns = required.to_vec();
+        if table == "thread_turns" && has_client_turn_id {
+            columns.push("client_turn_id");
+        }
+        let mut query = format!(
+            "SELECT {} FROM {table} WHERE thread_id=?1",
+            columns.join(",")
+        );
+        let mut params = vec![rusqlite::types::Value::Text(source.to_string())];
+        // Restrict the query itself: never include rows from a reverted tail.
+        if let Some(part) = span {
+            query.push_str(" AND rollout_ordinal>=?2 AND rollout_ordinal<?3");
+            params.push(i64::try_from(part.first).map_err(invalid)?.into());
+            params.push(i64::try_from(part.end).map_err(invalid)?.into());
+        }
+        query.push_str(" ORDER BY rowid");
+        let mut statement = db.prepare_cached(&query).map_err(invalid)?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(params))
+            .map_err(invalid)?;
+        let mut wrote = false;
+        while let Some(row) = rows.next().map_err(invalid)? {
+            let mut values = Map::new();
+            let mut truncated = false;
+            for (index, &column) in columns.iter().enumerate() {
+                let mut value = sql_value(row.get_ref(index).map_err(invalid)?)?;
+                if let Some(part) = span {
+                    if column == "thread_id" {
+                        value = owner.to_string().into();
+                    } else if matches!(
+                        column,
+                        "rollout_ordinal" | "rollout_end_ordinal" | "updated_at_ordinal"
+                    ) && !value.is_null()
+                    {
+                        let ordinal = value
+                            .as_u64()
+                            .map(|ordinal| {
+                                if column == "rollout_end_ordinal"
+                                    && !part.complete
+                                    && ordinal >= part.end
+                                    && projection_end.is_some_and(|end| ordinal < end)
+                                {
+                                    truncated = true;
+                                    part.end - 1
+                                } else {
+                                    ordinal
+                                }
+                            })
+                            .filter(|x| (part.first..part.end).contains(x))
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "{table}.{column} falls outside the visible rollout prefix"
+                                ))
+                            })?;
+                        value = (part.dest + (ordinal - part.first)).into();
+                    }
+                }
+                values.insert(column.to_owned(), value);
+            }
+            wrote = true;
+            if let Some(part) = span.filter(|_| table == "thread_turns") {
+                merge_turn(db, part, &mut values, truncated, interrupted)?;
+                if truncated {
+                    continue;
+                }
+            }
+            writer.record(table, owner, &Value::Object(values))?;
+        }
+        if !wrote
+            && span.is_some_and(|part| {
+                (table == "thread_turns" && part.needs_turns)
+                    || (table == "thread_realtime_items" && part.needs_realtime)
+            })
+        {
+            return Err(invalid(format!(
+                "{table} projection is missing for rollout {source}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn safe_staged_rollout(staging: &Path, archive: &str) -> Result<PathBuf, RehomeError> {
@@ -350,6 +555,15 @@ struct HistoryWriter {
     record_bytes: usize,
 }
 
+impl HistoryWriter {
+    fn record(&mut self, table: &str, owner: Uuid, columns: &Value) -> Result<(), RehomeError> {
+        self.record_bytes = 0;
+        let record = json!({"table":table,"thread_id":owner,"columns":columns});
+        serde_json::to_writer(&mut *self, &record).map_err(invalid)?;
+        self.write_all(b"\n").map_err(invalid)
+    }
+}
+
 impl Write for HistoryWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.record_bytes.saturating_add(bytes.len()) > MAX_RECORD_BYTES {
@@ -425,6 +639,92 @@ mod tests {
             classification: None,
         }];
         (root, home, staging, chats)
+    }
+
+    #[test]
+    fn fork_during_a_turn_keeps_one_visible_start_and_only_the_branch_end() {
+        use super::super::segments::Layout;
+        for explicit_abort in [true, false] {
+            let (_root, home, staging, chats) = fixture();
+            let owner = chats[0].task_id;
+            let prefix = Uuid::new_v4();
+            let db = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+            db.execute(
+                "UPDATE thread_history_projection_state SET thread_id=?1, next_rollout_ordinal=10",
+                [prefix.to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE thread_turns SET thread_id=?1, first_user_item_id='message-1',
+                started_at=20, rollout_end_ordinal=8, final_agent_item_id='hidden-reply',
+                completed_at=50, error_json='hidden-error' WHERE thread_id=?2",
+                [prefix.to_string(), owner.to_string()],
+            )
+            .unwrap();
+            db.execute("UPDATE thread_items SET thread_id=?1", [prefix.to_string()])
+                .unwrap();
+            db.execute(
+                "INSERT INTO thread_history_projection_state VALUES(?1,100,5)",
+                [owner.to_string()],
+            )
+            .unwrap();
+            if explicit_abort {
+                db.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,rollout_end_ordinal,status,completed_at)
+                    VALUES(?1,'turn-1',4,4,'interrupted',42)", [owner.to_string()]).unwrap();
+            }
+            drop(db);
+            let layout = Layout {
+                next: 4,
+                spans: vec![
+                    Span {
+                        id: prefix,
+                        first: 1,
+                        end: 3,
+                        dest: 1,
+                        bytes: 50,
+                        complete: false,
+                        needs_turns: true,
+                        needs_realtime: false,
+                    },
+                    Span {
+                        id: owner,
+                        first: 4,
+                        end: 5,
+                        dest: 3,
+                        bytes: 100,
+                        complete: true,
+                        needs_turns: explicit_abort,
+                        needs_realtime: false,
+                    },
+                ],
+            };
+            stage_with_layouts(&home, &staging, &chats, &Layouts::from([(owner, layout)])).unwrap();
+            let output = fs::read_to_string(staging.join(HISTORY_SOURCE)).unwrap();
+            assert!(!output.contains("hidden-"));
+            let turns = output
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row["table"] == "thread_turns")
+                .collect::<Vec<_>>();
+            assert_eq!(turns.len(), 1);
+            let turn = &turns[0]["columns"];
+            assert_eq!(turn["rollout_ordinal"], 1);
+            assert_eq!(turn["first_user_item_id"], "message-1");
+            assert_eq!(turn["started_at"], "20");
+            assert_eq!(turn["status"], "interrupted");
+            assert_eq!(
+                turn["rollout_end_ordinal"],
+                if explicit_abort { 3 } else { 2 }
+            );
+            assert_eq!(
+                turn["completed_at"],
+                if explicit_abort {
+                    json!("42")
+                } else {
+                    Value::Null
+                }
+            );
+        }
     }
 
     #[test]

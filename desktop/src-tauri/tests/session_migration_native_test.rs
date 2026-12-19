@@ -28,6 +28,34 @@ fn migrate_new_codex_state_into_an_existing_personal_project() -> Result<(), Box
     let target_home = root.join("target/.codex");
     let target_project_folder = root.join("target/already-cloned");
     let source = discover_codex(Some(source_home.clone()))?;
+    if receipt["segmented"] == true {
+        assert!(source.unsupported_conversation_paths.is_empty());
+        assert!(source.conversation_paths.len() > source.conversations.len());
+        for chat in &source.conversations {
+            let dependency = chat
+                .classification
+                .as_ref()
+                .and_then(|c| c.required_source_id);
+            let expected = (chat.task_id.to_string() == receipt["fork"].as_str().unwrap())
+                .then(|| receipt["second"].as_str().unwrap().parse::<Uuid>().unwrap());
+            assert_eq!(
+                dependency, expected,
+                "the picker must never request a hidden segment ID"
+            );
+        }
+        // Compress both current segments and old prefixes, leaving the native
+        // logical paths in SQLite. Keep the parent still readable for advance.
+        for path in &source.conversation_paths {
+            if path
+                .to_string_lossy()
+                .contains(receipt["pinned"].as_str().unwrap())
+            {
+                let compressed = zstd::stream::encode_all(fs::File::open(path)?, 3)?;
+                fs::write(path.with_extension("jsonl.zst"), compressed)?;
+                fs::remove_file(path)?;
+            }
+        }
+    }
     let archived = source
         .conversations
         .iter()
@@ -39,6 +67,22 @@ fn migrate_new_codex_state_into_an_existing_personal_project() -> Result<(), Box
     fs::write(&compressed_path, &compressed)?;
     fs::remove_file(archived_path)?;
     let (preview, options) = export_native_package(&root, "only-conversations.rehome")?;
+    if receipt["segmented"] == true {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(fs::File::open(&preview.package_path)?)?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            if entry.name().ends_with(".jsonl") {
+                let mut text = String::new();
+                entry.read_to_string(&mut text)?;
+                assert!(
+                    !text.contains("Reverted turn must stay out of the package"),
+                    "reverted tail in {}",
+                    entry.name()
+                );
+            }
+        }
+    }
     assert_eq!(fs::read(&compressed_path)?, compressed);
     let expected_chats = if receipt.get("fork").is_some() { 5 } else { 4 };
     assert_eq!(preview.manifest.counts.conversations, expected_chats);

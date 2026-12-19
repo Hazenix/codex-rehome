@@ -149,6 +149,16 @@ pub(crate) fn merge(
         }
         positions.insert(session.source_task_id, offsets);
     }
+    let mut attachments_by_thread: HashMap<Uuid, Vec<&ReferenceRewrite>> = HashMap::new();
+    for rewrite in rewrites
+        .iter()
+        .filter(|r| r.kind == super::models::ReferenceRewriteKind::AttachmentPath)
+    {
+        attachments_by_thread
+            .entry(rewrite.source_task_id)
+            .or_default()
+            .push(rewrite);
+    }
     spool.seek(SeekFrom::Start(0)).map_err(failed)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -226,14 +236,12 @@ pub(crate) fn merge(
                 .as_str()
                 .ok_or_else(|| failed("history item_json must be a string"))?;
             let mut parsed: Value = serde_json::from_str(text).map_err(failed)?;
-            let before = parsed.clone();
-            let selected = rewrites
-                .iter()
-                .filter(|rewrite| rewrite.source_task_id == session.source_task_id)
-                .collect::<Vec<_>>();
-            attachments::rewrite_record(&mut parsed, &selected);
-            if parsed != before {
-                *item = serde_json::to_string(&parsed).map_err(failed)?.into();
+            if let Some(selected) = attachments_by_thread.get(&session.source_task_id) {
+                let before = parsed.clone();
+                attachments::rewrite_record(&mut parsed, selected);
+                if parsed != before {
+                    *item = serde_json::to_string(&parsed).map_err(failed)?.into();
+                }
             }
         }
         row.columns.insert(

@@ -75,6 +75,19 @@ pub fn discover_codex_with_context(
     override_home: Option<PathBuf>,
     context: &DiscoveryContext,
 ) -> Result<CodexInventory, RehomeError> {
+    discover_with_rollouts(override_home, context).map(|(inventory, _)| inventory)
+}
+
+pub(super) fn discover_for_export(
+    home: PathBuf,
+) -> Result<(CodexInventory, super::segments::Catalog), RehomeError> {
+    discover_with_rollouts(Some(home), &DiscoveryContext::from_process_environment())
+}
+
+fn discover_with_rollouts(
+    override_home: Option<PathBuf>,
+    context: &DiscoveryContext,
+) -> Result<(CodexInventory, super::segments::Catalog), RehomeError> {
     let requested_codex_home = resolve_codex_home(override_home, context)?;
     let (codex_home, linked_home_resolved) = resolve_existing_codex_home(&requested_codex_home)?;
     let mut warnings = Vec::new();
@@ -190,7 +203,7 @@ pub fn discover_codex_with_context(
     }
     let projects = discovered_projects(&project_paths);
     let mut unreadable_compressed_paths = Vec::new();
-    let conversations = discovered_conversations(
+    let (conversations, catalog) = discovered_conversations(
         &codex_home,
         &conversation_paths,
         session_index_path.as_deref(),
@@ -262,35 +275,38 @@ pub fn discover_codex_with_context(
     );
 
     let source_device_id = installation_namespace(&codex_home);
-    Ok(CodexInventory {
-        codex_home,
-        source_os: current_source_os(),
-        source_arch: env::consts::ARCH.to_owned(),
-        source_device_id,
-        counts: ContentCounts {
-            projects: projects.len() as u64,
-            project_files: 0,
-            conversations: conversations.len() as u64,
-            skills: skills.len() as u64,
-            plugins: plugins.len() as u64,
-            generated_images: generated_images.len() as u64,
-            sqlite_threads,
+    Ok((
+        CodexInventory {
+            codex_home,
+            source_os: current_source_os(),
+            source_arch: env::consts::ARCH.to_owned(),
+            source_device_id,
+            counts: ContentCounts {
+                projects: projects.len() as u64,
+                project_files: 0,
+                conversations: conversations.len() as u64,
+                skills: skills.len() as u64,
+                plugins: plugins.len() as u64,
+                generated_images: generated_images.len() as u64,
+                sqlite_threads,
+            },
+            projects,
+            project_paths,
+            conversations,
+            conversation_paths,
+            unsupported_conversation_paths,
+            session_index_path,
+            state_db_path,
+            skill_paths,
+            plugin_paths,
+            generated_image_paths,
+            skills,
+            plugins,
+            generated_images,
+            warnings,
         },
-        projects,
-        project_paths,
-        conversations,
-        conversation_paths,
-        unsupported_conversation_paths,
-        session_index_path,
-        state_db_path,
-        skill_paths,
-        plugin_paths,
-        generated_image_paths,
-        skills,
-        plugins,
-        generated_images,
-        warnings,
-    })
+        catalog,
+    ))
 }
 
 fn resolve_existing_codex_home(path: &Path) -> Result<(PathBuf, bool), RehomeError> {
@@ -425,8 +441,9 @@ fn discovered_conversations(
     current_state: (&BTreeMap<Uuid, PathBuf>, &BTreeMap<Uuid, Value>),
     warnings: &mut Vec<String>,
     unreadable_compressed_paths: &mut Vec<PathBuf>,
-) -> Vec<ConversationEntry> {
+) -> (Vec<ConversationEntry>, super::segments::Catalog) {
     let (active_rollout_paths, current_threads) = current_state;
+    let mut catalog = super::segments::Catalog::default();
     let index = read_session_index_entries(session_index_path, warnings);
     let mut conversations = Vec::new();
     for path in paths {
@@ -465,6 +482,7 @@ fn discovered_conversations(
             unreadable_compressed_paths.push(path.clone());
         }
         let task_id = session.task_id;
+        catalog.observe(path, &session);
         let mut metadata = index.get(&task_id).unwrap_or(&session.fields).clone();
         if let Some(current) = current_threads.get(&task_id) {
             if let Some(cwd) = current
@@ -565,7 +583,8 @@ fn discovered_conversations(
         selected.extend(candidates);
     }
     selected.sort_by_key(|conversation| conversation.task_id);
-    selected
+    catalog.resolve(codex_home, &mut selected);
+    (selected, catalog)
 }
 
 fn discovered_rollout_matches(
@@ -647,19 +666,17 @@ fn plain_rollout_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn conversation_classification(fields: &Value) -> Option<ConversationClassification> {
+    let required_source_id = crate::core::lineage::required_source(fields).ok().flatten();
     if metadata_string(fields, &["thread_source"]).as_deref() != Some("subagent")
         && fields.pointer("/source/subagent/thread_spawn").is_none()
-        && crate::core::lineage::required_source(fields)
-            .ok()
-            .flatten()
-            .is_none()
+        && required_source_id.is_none()
     {
         return None;
     }
     Some(ConversationClassification {
         fork_only: metadata_string(fields, &["thread_source"]).as_deref() != Some("subagent")
             && fields.pointer("/source/subagent/thread_spawn").is_none(),
-        required_source_id: crate::core::lineage::required_source(fields).ok().flatten(),
+        required_source_id,
         parent_task_id: metadata_uuid(fields, &["parent_thread_id", "forked_from_id"]),
         agent_path: metadata_string(fields, &["agent_path"]).or_else(|| {
             fields

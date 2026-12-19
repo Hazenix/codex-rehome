@@ -1,7 +1,7 @@
 use crate::core::{
     discovery::{
-        associated_project_id, conversation_classification, conversation_title, discover_codex,
-        is_compressed_rollout, StateDatabaseSnapshot,
+        associated_project_id, conversation_classification, conversation_title,
+        discover_for_export, is_compressed_rollout, StateDatabaseSnapshot,
     },
     error::{ErrorCode, RehomeError},
     exclusions::is_forbidden,
@@ -116,7 +116,7 @@ fn create_package_with_overwrite(
     project_references: Option<&[ProjectEntry]>,
 ) -> Result<CreatePackageReport, RehomeError> {
     validate_output_path(&request.output_path, replace_existing)?;
-    let inventory = discover_codex(Some(request.codex_home.clone()))?;
+    let (inventory, rollouts) = discover_for_export(request.codex_home.clone())?;
     let requested_ids: HashSet<_> = request.conversation_ids.iter().copied().collect();
     let selected_archives: HashSet<_> = inventory
         .conversations
@@ -218,7 +218,7 @@ fn create_package_with_overwrite(
                 )?;
             }
         }
-        let conversations = stage_conversations(
+        let mut conversations = stage_conversations(
             ConversationSelection {
                 paths: &selected_paths,
                 codex_home: &request.codex_home,
@@ -233,6 +233,22 @@ fn create_package_with_overwrite(
             &mut counts,
         )?;
 
+        let layouts = rollouts.materialize(staging.path(), &conversations)?;
+        for chat in &mut conversations {
+            if layouts.contains_key(&chat.task_id) {
+                let path = staging.path().join(&chat.archive_path);
+                let metadata = session_identity_from_file(&path)?
+                    .ok_or_else(|| package_invalid("missing merged header"))?;
+                chat.classification = conversation_classification(&metadata.fields);
+                chat.content_hash =
+                    hash_reader(&mut fs::File::open(&path).map_err(io_package_error)?)?;
+                payloads
+                    .entries
+                    .get_mut(&chat.archive_path)
+                    .expect("staged conversation")
+                    .hash = chat.content_hash.clone();
+            }
+        }
         let attachments = if project_references.is_some() {
             crate::core::attachments::collect(
                 &request.codex_home,
@@ -346,10 +362,11 @@ fn create_package_with_overwrite(
             counts.sqlite_threads = thread_export.count;
         }
         if project_references.is_some() {
-            if let Some(hash) = crate::core::history_export::stage(
+            if let Some(hash) = crate::core::history_export::stage_with_layouts(
                 &request.codex_home,
                 staging.path(),
                 &conversations,
+                &layouts,
             )? {
                 payloads.insert(
                     crate::core::history_export::HISTORY_SOURCE.to_owned(),
@@ -1043,7 +1060,7 @@ fn stage_conversations(
         let task_candidates = candidates
             .remove(&task_id)
             .ok_or_else(|| package_invalid("one or more selected conversations were not found"))?;
-        let (source, _) = select_conversation_rollout(
+        let (source, fields) = select_conversation_rollout(
             task_id,
             task_candidates,
             selection.active_rollout_paths,
@@ -1065,6 +1082,13 @@ fn stage_conversations(
             .and_then(|stem| stem.to_str())
             .and_then(|stem| {
                 let (index, id) = super::rollout::filename_identity(stem)?;
+                // Older non-paginated reverts use the same underscore suffix
+                // for independent snapshots. Keep the active snapshot's name.
+                if stem.as_bytes().get(index + 36) == Some(&b'_')
+                    && fields["history_mode"] != "paginated"
+                {
+                    return None;
+                }
                 (id == task_id && index + 36 < stem.len())
                     .then(|| relative.with_file_name(format!("{}{id}.jsonl", &stem[..index])))
             })
@@ -2383,12 +2407,12 @@ fn usable_parent(path: &Path) -> &Path {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct SourceFingerprint {
+pub(super) struct SourceFingerprint {
     length: u64,
     modified: SystemTime,
 }
 
-fn source_fingerprint(path: &Path) -> Result<SourceFingerprint, RehomeError> {
+pub(super) fn source_fingerprint(path: &Path) -> Result<SourceFingerprint, RehomeError> {
     let metadata = fs::symlink_metadata(path).map_err(io_package_error)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(package_invalid("package source is not a regular file"));

@@ -17,6 +17,7 @@ pub mod planner;
 pub(crate) mod projects;
 pub mod restore;
 pub(crate) mod rollout;
+pub(crate) mod segments;
 pub(crate) mod session;
 pub(crate) mod session_stream;
 pub(crate) mod sidebar;

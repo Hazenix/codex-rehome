@@ -18,7 +18,7 @@ pub(crate) fn filename_identity(stem: &str) -> Option<(usize, uuid::Uuid)> {
         let Some(text) = stem.get(index..end) else {
             continue;
         };
-        if end != stem.len() && !matches!(stem.as_bytes().get(end), Some(b'-' | b'.')) {
+        if end != stem.len() && !matches!(stem.as_bytes().get(end), Some(b'-' | b'.' | b'_')) {
             continue;
         }
         if let Ok(id) = uuid::Uuid::parse_str(text) {
@@ -26,6 +26,16 @@ pub(crate) fn filename_identity(stem: &str) -> Option<(usize, uuid::Uuid)> {
         }
     }
     None
+}
+
+/// Native Codex names replacement rollouts <thread>_<rollout>. The original
+/// rollout has no suffix. Older ReHome dash-delimited aliases are not native IDs.
+pub(crate) fn native_segment(path: &Path) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    let logical = logical_path(path);
+    let stem = logical.file_stem()?.to_str()?;
+    let (offset, owner) = filename_identity(stem)?;
+    let suffix = stem.get(offset + 36..)?.strip_prefix('_')?;
+    Some((owner, uuid::Uuid::parse_str(suffix).ok()?))
 }
 
 pub(crate) fn is_compressed(path: &Path) -> bool {
@@ -91,6 +101,7 @@ mod filename_tests {
         for stem in [
             format!("rollout-{id}"),
             format!("rollout-2026-11-07T01-02-03-{id}-{segment}"),
+            format!("rollout-2026-11-07T01-02-03-{id}_{segment}"),
             format!("rollout-2026-11-07T01-02-03-{id}.segment-{segment}"),
         ] {
             let (offset, actual) = filename_identity(&stem).unwrap();
