@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     time::Duration,
@@ -45,7 +44,7 @@ pub(crate) fn validate_database(database: &Path) -> Result<(), RehomeError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(failed)?;
-    validate_schema(&connection)
+    validate_schema(&connection).map(|_| ())
 }
 
 /// Validate and spool bounded rows before changing SQL; failures roll back the whole projection.
@@ -74,7 +73,7 @@ pub(crate) fn merge(
     connection
         .pragma_update(None, "trusted_schema", false)
         .map_err(failed)?;
-    validate_schema(&connection)?;
+    let has_client_turn_id = validate_schema(&connection)?;
     let mut spool = tempfile::tempfile().map_err(failed)?;
     let mut required: BTreeMap<Uuid, BTreeSet<i64>> = BTreeMap::new();
     let mut counts: BTreeMap<(Uuid, String), usize> = BTreeMap::new();
@@ -241,7 +240,13 @@ pub(crate) fn merge(
             "thread_id".into(),
             session.target_task_id.to_string().into(),
         );
-        let columns = table_columns(&row.table)?;
+        let mut columns = table_columns(&row.table)?.to_vec();
+        if has_client_turn_id
+            && row.table == "thread_turns"
+            && row.columns.contains_key("client_turn_id")
+        {
+            columns.push("client_turn_id");
+        }
         let values = columns
             .iter()
             .map(|column| sql_value(&row.columns[*column]))
@@ -273,7 +278,16 @@ fn table_columns(table: &str) -> Result<&'static [&'static str], RehomeError> {
 fn validate_row(value: &Value) -> Result<HistoryRow, RehomeError> {
     let row: HistoryRow = serde_json::from_value(value.clone()).map_err(failed)?;
     let columns = table_columns(&row.table)?;
-    if row.columns.len() != columns.len()
+    let has_client_id = row.table == "thread_turns" && row.columns.contains_key("client_turn_id");
+    if has_client_id
+        && !matches!(
+            row.columns["client_turn_id"],
+            Value::String(_) | Value::Null
+        )
+    {
+        return Err(failed("invalid history client turn ID"));
+    }
+    if row.columns.len() != columns.len() + usize::from(has_client_id)
         || columns
             .iter()
             .any(|column| !row.columns.contains_key(*column))
@@ -316,7 +330,7 @@ fn sql_value(value: &Value) -> Result<SqlValue, RehomeError> {
 }
 
 fn rollout_positions(path: &Path, required: &BTreeSet<i64>) -> Result<Positions, RehomeError> {
-    let mut reader = BufReader::new(File::open(path).map_err(failed)?);
+    let mut reader = BufReader::new(super::rollout::open(path).map_err(failed)?);
     let mut line = Vec::new();
     let mut result = Positions {
         ranges: BTreeMap::new(),
@@ -494,6 +508,41 @@ mod tests {
             writeln!(bytes, "{row}").unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn imports_optional_client_turn_id_on_supported_targets_only() {
+        for supports_client_id in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let database = root.path().join("thread_history_1.sqlite");
+            let connection = schema(&database);
+            if supports_client_id {
+                connection
+                    .execute_batch("ALTER TABLE thread_turns ADD COLUMN client_turn_id TEXT")
+                    .unwrap();
+            }
+            let (session, _, _) = fixture(root.path());
+            let mut rows = payload(&session, false);
+            let first_end = rows.iter().position(|byte| *byte == b'\n').unwrap();
+            let mut turn: Value = serde_json::from_slice(&rows[..first_end]).unwrap();
+            turn["columns"]["client_turn_id"] = "client-turn".into();
+            rows.splice(..first_end, serde_json::to_vec(&turn).unwrap());
+            merge(&database, rows.as_slice(), &[session], &[]).unwrap();
+            let query = if supports_client_id {
+                "SELECT client_turn_id FROM thread_turns"
+            } else {
+                "SELECT turn_id FROM thread_turns"
+            };
+            let actual: String = connection.query_row(query, [], |row| row.get(0)).unwrap();
+            assert_eq!(
+                actual,
+                if supports_client_id {
+                    "client-turn"
+                } else {
+                    "turn"
+                }
+            );
+        }
     }
 
     #[test]

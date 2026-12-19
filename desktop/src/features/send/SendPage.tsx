@@ -35,6 +35,7 @@ import {
 } from "../../lib/types";
 
 interface SendPageProps {
+  defaultSessionsOnly?: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
   inventory: CodexInventory | null;
   onOperationStart: () => void;
@@ -53,6 +54,7 @@ function isSubagent(conversation: ConversationEntry) {
 }
 
 export default function SendPage({
+  defaultSessionsOnly = false,
   headingRef,
   inventory,
   onOperationStart,
@@ -62,7 +64,7 @@ export default function SendPage({
   const { t } = useI18n();
   const [step, setStep] = useState<"selection" | "review">("selection");
   const [search, setSearch] = useState("");
-  const [includeProjectFiles, setIncludeProjectFiles] = useState(true);
+  const [includeProjectFiles, setIncludeProjectFiles] = useState(!defaultSessionsOnly);
   const [projects, setProjects] = useState<Set<string>>(new Set());
   const [conversations, setConversations] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -376,6 +378,9 @@ export default function SendPage({
         <p className="privacy-note">
           {t("请保留迁移包，直到新电脑的旧对话确认能用。")}
         </p>
+        {!includeProjectFiles && (
+          <p className="privacy-note">{t("迁移包未加密。如需云端中转，请先在本机加密。")}</p>
+        )}
         <details className="technical-details">
           <summary>{t("查看保存位置与校验")}</summary>
           <code>{report.package_path}</code>

@@ -211,7 +211,7 @@ export default function HistoryPage({
                     <time>{formatDate(transaction.created_at, locale)}</time>
                   </span>
                   <span>
-                    {t("{count} 个文件", { count: transaction.changed_files })}
+                    {t("{count} 个回滚项", { count: transaction.changed_files })}
                   </span>
                 </button>
                 <button

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 pub(crate) const SOURCE: &str = "codex/metadata/attachments.json";
 pub(crate) const DESCRIPTOR: &str = "_rehome_file_attachments";
+const PATH_KEYS: &[&str] = &["path", "file_path", "local_path"];
+const FILE_METADATA_KEYS: &[&str] = &["name", "filename", "mime_type", "size_bytes"];
+const MAX_ATTACHMENT_ENTRIES: usize = 100_000;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct AttachmentManifest {
@@ -76,8 +79,7 @@ pub(crate) fn collect(
         let connection =
             Connection::open_with_flags(snapshot.database_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(failed)?;
-        let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_attachments')", [], |row| row.get(0)).map_err(failed)?;
-        if exists {
+        if has_attachment_table(&connection)? {
             let mut statement = connection.prepare("SELECT id, attachment_type, identity_key, payload, created_at FROM thread_attachments WHERE thread_id = ? ORDER BY created_at, id").map_err(failed)?;
             for conversation in conversations {
                 let mut rows = statement
@@ -99,38 +101,24 @@ pub(crate) fn collect(
                     validate_path_aliases(&payload, path)?;
                     references.insert((conversation.task_id, path.to_owned()));
                     // Only known file descriptors travel, not arbitrary client-defined metadata.
-                    let mut portable = Map::new();
-                    for key in [
-                        "path",
-                        "file_path",
-                        "local_path",
-                        "name",
-                        "filename",
-                        "mime_type",
-                        "size_bytes",
-                    ] {
-                        if let Some(value) = payload.get(key).filter(|value| {
-                            value.is_string()
-                                || value.is_number()
-                                || value.is_boolean()
-                                || value.is_null()
-                        }) {
-                            portable.insert(key.into(), value.clone());
-                        }
+                    let mut portable = payload;
+                    if let Some(fields) = portable.as_object_mut() {
+                        fields.retain(|key, value| is_portable_field(key, value));
                     }
                     manifest.records.push(AttachmentRecord {
                         source_thread_id: conversation.task_id,
                         id: row.get(0).map_err(failed)?,
                         attachment_type,
                         identity_key: row.get(2).map_err(failed)?,
-                        payload: portable.into(),
+                        payload: portable,
                         created_at: row.get(4).map_err(failed)?,
                     });
                 }
             }
         }
     }
-    if references.len() > 100_000 {
+    if references.len() > MAX_ATTACHMENT_ENTRIES || manifest.records.len() > MAX_ATTACHMENT_ENTRIES
+    {
         return Err(invalid("too many selected attachment references"));
     }
     let mut snapshots: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -221,6 +209,24 @@ fn snapshot_file(home: &Path, text: &str, staging: &Path) -> Result<(String, Str
         )
         .map_err(failed)?;
     let before = source.metadata().map_err(failed)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        // 直接核对即将读取的句柄，避免按文件名重新打开时指向另一份文件。
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(source.as_raw_handle(), &mut information) } == 0 {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        if information.nNumberOfLinks != 1 {
+            return Err(invalid("selected attachment is hard linked"));
+        }
+        if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid("selected attachment crosses a reparse point"));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -295,7 +301,9 @@ pub(crate) fn decorate_threads(
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<AttachmentManifest, RehomeError> {
     let manifest: AttachmentManifest = serde_json::from_slice(bytes).map_err(failed)?;
-    if manifest.files.len() > 100_000 || manifest.records.len() > 100_000 {
+    if manifest.files.len() > MAX_ATTACHMENT_ENTRIES
+        || manifest.records.len() > MAX_ATTACHMENT_ENTRIES
+    {
         return Err(invalid("attachment metadata exceeds its entry limit"));
     }
     for file in &manifest.files {
@@ -306,6 +314,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<AttachmentManifest, RehomeError> {
                 .content_hash
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit())
+            || path != file.archive_path
             || !path.starts_with(&expected)
             || path[expected.len()..].contains('/')
             || is_forbidden(Path::new(&path))
@@ -370,6 +379,20 @@ pub(crate) fn planned_files(
     Ok(paths)
 }
 
+fn has_attachment_table(connection: &Connection) -> Result<bool, RehomeError> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_attachments')",
+        [],
+        |row| row.get(0),
+    ).map_err(failed)
+}
+
+fn is_portable_field(key: &str, value: &Value) -> bool {
+    (PATH_KEYS.contains(&key) || FILE_METADATA_KEYS.contains(&key))
+        && !value.is_array()
+        && !value.is_object()
+}
+
 fn file_type(kind: &str) -> bool {
     matches!(
         kind,
@@ -377,13 +400,13 @@ fn file_type(kind: &str) -> bool {
     )
 }
 fn file_payload_path(value: &Value) -> Option<&str> {
-    ["path", "file_path", "local_path"]
+    PATH_KEYS
         .iter()
         .find_map(|key| value.get(key).and_then(Value::as_str))
 }
 
 fn validate_path_aliases(payload: &Value, path: &str) -> Result<(), RehomeError> {
-    for key in ["path", "file_path", "local_path"] {
+    for &key in PATH_KEYS {
         if payload
             .get(key)
             .is_some_and(|value| value.as_str() != Some(path))
@@ -396,70 +419,102 @@ fn validate_path_aliases(payload: &Value, path: &str) -> Result<(), RehomeError>
     Ok(())
 }
 
-fn visit_file_fields(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
-    if let Some(values) = value.as_array_mut() {
-        for value in values {
-            visit_file_fields(value, visit);
+// 导出和改写使用同一组 JSON Pointer。只识别用户输入的固定层级，工具输出即使包含
+// 看似合法的 UserMessage 或 local_image 对象，也不能触发本机文件读取。
+fn user_attachment_fields(record: &Value) -> Vec<String> {
+    let prefix = match record.get("type").and_then(Value::as_str) {
+        Some("event_msg")
+            if matches!(
+                record.pointer("/payload/type").and_then(Value::as_str),
+                Some("item_started" | "item_completed")
+            ) =>
+        {
+            "/payload/item"
         }
-        return;
-    }
-    let Some(object) = value.as_object_mut() else {
-        return;
+        Some("event_msg" | "response_item") => "/payload",
+        _ => "", // 分页历史的 item_json 直接保存消息对象。
     };
-    if matches!(
-        object.get("type").and_then(Value::as_str),
-        Some("local_image" | "local_audio" | "local_file" | "localImage" | "localAudio")
-    ) {
-        if let Some(path) = object.get_mut("path") {
-            visit(path);
-        }
+    let Some(message) = record.pointer(prefix) else {
+        return Vec::new();
+    };
+    match message.get("type").and_then(Value::as_str) {
+        Some("user_message" | "userMessage" | "UserMessage") => {}
+        Some("message") if message.get("role").and_then(Value::as_str) == Some("user") => {}
+        _ => return Vec::new(),
     }
-    if object.get("type").and_then(Value::as_str) == Some("user_message") {
-        if let Some(images) = object.get_mut("local_images").and_then(Value::as_array_mut) {
-            for image in images {
-                visit(image);
+    let mut fields = Vec::new();
+    for key in ["local_images", "localImages"] {
+        if let Some(images) = message.get(key).and_then(Value::as_array) {
+            for (index, image) in images.iter().enumerate() {
+                if image.is_string() {
+                    fields.push(format!("{prefix}/{key}/{index}"));
+                }
             }
         }
     }
-    for key in ["payload", "content", "items", "item"] {
-        if let Some(value) = object.get_mut(key) {
-            visit_file_fields(value, visit);
+    if let Some(content) = message.get("content").and_then(Value::as_array) {
+        for (index, item) in content.iter().enumerate() {
+            if matches!(
+                item.get("type").and_then(Value::as_str),
+                Some(
+                    "local_image"
+                        | "local_audio"
+                        | "local_file"
+                        | "localImage"
+                        | "localAudio"
+                        | "localFile"
+                )
+            ) {
+                fields.push(format!("{prefix}/content/{index}/path"));
+            }
         }
     }
+    fields
 }
 
-fn record_paths(value: &Value) -> Vec<String> {
-    let mut paths = Vec::new();
-    visit_file_fields(&mut value.clone(), &mut |value| {
-        if let Some(path) = value.as_str() {
-            paths.push(path.to_owned());
-        }
-    });
-    paths
+fn record_paths(record: &Value) -> impl Iterator<Item = String> + '_ {
+    user_attachment_fields(record)
+        .into_iter()
+        .filter_map(|field| record.pointer(&field)?.as_str().map(str::to_owned))
 }
 
-pub(crate) fn rewrite_record(value: &mut Value, rewrites: &[&ReferenceRewrite]) {
-    visit_file_fields(value, &mut |value| {
+pub(crate) fn rewrite_record(record: &mut Value, rewrites: &[&ReferenceRewrite]) {
+    for field in user_attachment_fields(record) {
+        let Some(value) = record.pointer_mut(&field) else {
+            continue;
+        };
         if let Some(rewrite) = rewrites.iter().find(|rewrite| {
             rewrite.kind == ReferenceRewriteKind::AttachmentPath
                 && value.as_str() == Some(rewrite.from.as_str())
         }) {
             *value = Value::String(rewrite.to.clone());
         }
-    });
+    }
 }
 
-pub(crate) fn import_records(
+enum AttachmentChanges {
+    Unchanged,
+    Conflict,
+    Insert {
+        target_id: Uuid,
+        records: Vec<AttachmentRecord>,
+    },
+}
+
+// 预览和写入都要基于改写后的路径比较同一份记录。写入时重新检查以保留预览后的本机改动。
+fn plan_records(
     connection: &Connection,
     row: &Map<String, Value>,
     rewrites: &[ReferenceRewrite],
-) -> Result<(), RehomeError> {
+) -> Result<AttachmentChanges, RehomeError> {
     let Some(records) = row.get(DESCRIPTOR) else {
-        return Ok(());
+        return Ok(AttachmentChanges::Unchanged);
     };
     let records: Vec<AttachmentRecord> = serde_json::from_value(records.clone()).map_err(failed)?;
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_attachments')", [], |row| row.get(0)).map_err(failed)?;
-    if !exists {
+    if records.is_empty() {
+        return Ok(AttachmentChanges::Unchanged);
+    }
+    if !has_attachment_table(connection)? {
         return Err(invalid(
             "target Codex does not support file attachment records",
         ));
@@ -468,6 +523,7 @@ pub(crate) fn import_records(
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("attachment owner is missing"))?;
+    let mut pending = BTreeMap::<(String, String), AttachmentRecord>::new();
     for mut record in records {
         if target_id != record.source_thread_id.to_string()
             && !rewrites.iter().any(|rewrite| {
@@ -487,19 +543,10 @@ pub(crate) fn import_records(
             .payload
             .as_object()
             .ok_or_else(|| invalid("file attachment payload must be an object"))?;
-        if fields.iter().any(|(key, value)| {
-            !matches!(
-                key.as_str(),
-                "path"
-                    | "file_path"
-                    | "local_path"
-                    | "name"
-                    | "filename"
-                    | "mime_type"
-                    | "size_bytes"
-            ) || value.is_array()
-                || value.is_object()
-        }) {
+        if fields
+            .iter()
+            .any(|(key, value)| !is_portable_field(key, value))
+        {
             return Err(invalid(
                 "file attachment payload contains unsupported fields",
             ));
@@ -516,7 +563,7 @@ pub(crate) fn import_records(
                     && rewrite.from == old_path
             })
             .ok_or_else(|| invalid("file attachment has no verified destination mapping"))?;
-        for key in ["path", "file_path", "local_path"] {
+        for &key in PATH_KEYS {
             if record.payload.get(key).and_then(Value::as_str) == Some(old_path.as_str()) {
                 record.payload[key] = Value::String(rewrite.to.clone());
             }
@@ -524,22 +571,72 @@ pub(crate) fn import_records(
         if record.identity_key == old_path {
             record.identity_key = rewrite.to.clone();
         }
-        let payload = serde_json::to_string(&record.payload).map_err(failed)?;
-        let existing: Option<String> = connection.query_row("SELECT payload FROM thread_attachments WHERE thread_id=? AND attachment_type=? AND identity_key=?", [target_id, &record.attachment_type, &record.identity_key], |row| row.get(0)).optional().map_err(failed)?;
+        let existing: Option<String> = connection.query_row(
+            "SELECT payload FROM thread_attachments WHERE thread_id=? AND attachment_type=? AND identity_key=?",
+            [target_id, &record.attachment_type, &record.identity_key],
+            |row| row.get(0),
+        ).optional().map_err(failed)?;
         if let Some(existing) = existing {
             if serde_json::from_str::<Value>(&existing).map_err(failed)? != record.payload {
-                return Err(invalid(
-                    "target file attachment was changed; its record was preserved",
-                ));
+                return Ok(AttachmentChanges::Conflict);
             }
             continue;
         }
-        let id = Uuid::new_v5(
-            &target_id.parse::<Uuid>().map_err(failed)?,
-            record.id.as_bytes(),
-        )
-        .to_string();
-        connection.execute("INSERT INTO thread_attachments (id,thread_id,attachment_type,identity_key,payload,created_at) VALUES (?,?,?,?,?,?)", rusqlite::params![id, target_id, record.attachment_type, record.identity_key, payload, record.created_at]).map_err(failed)?;
+        // 同名同内容的源文件会共享目标路径。以路径为标识的记录也要合并，避免重复插入。
+        let key = (record.attachment_type.clone(), record.identity_key.clone());
+        match pending.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(record);
+            }
+            Entry::Occupied(slot) if slot.get().payload != record.payload => {
+                return Err(invalid(
+                    "file attachments disagree on the same destination identity",
+                ));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    if pending.is_empty() {
+        return Ok(AttachmentChanges::Unchanged);
+    }
+    Ok(AttachmentChanges::Insert {
+        target_id: target_id.parse().map_err(failed)?,
+        records: pending.into_values().collect(),
+    })
+}
+
+pub(crate) fn has_record_conflict(
+    connection: &Connection,
+    row: &Map<String, Value>,
+    rewrites: &[ReferenceRewrite],
+) -> Result<bool, RehomeError> {
+    Ok(matches!(
+        plan_records(connection, row, rewrites)?,
+        AttachmentChanges::Conflict
+    ))
+}
+
+pub(crate) fn import_records(
+    connection: &Connection,
+    row: &Map<String, Value>,
+    rewrites: &[ReferenceRewrite],
+) -> Result<(), RehomeError> {
+    let (target_id, records) = match plan_records(connection, row, rewrites)? {
+        AttachmentChanges::Unchanged => return Ok(()),
+        AttachmentChanges::Conflict => {
+            return Err(invalid(
+                "target file attachment was changed; its record was preserved",
+            ))
+        }
+        AttachmentChanges::Insert { target_id, records } => (target_id, records),
+    };
+    for record in records {
+        let id = Uuid::new_v5(&target_id, record.id.as_bytes()).to_string();
+        let payload = serde_json::to_string(&record.payload).map_err(failed)?;
+        connection.execute(
+            "INSERT INTO thread_attachments (id,thread_id,attachment_type,identity_key,payload,created_at) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![id, target_id.to_string(), record.attachment_type, record.identity_key, payload, record.created_at],
+        ).map_err(failed)?;
     }
     Ok(())
 }

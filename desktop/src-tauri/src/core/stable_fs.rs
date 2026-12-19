@@ -147,6 +147,34 @@ mod tests {
     }
 
     #[test]
+    fn pinned_move_between_directories_never_replaces_a_concurrent_file() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let archive = root.path().join("archived_sessions");
+        fs::create_dir(&sessions).unwrap();
+        fs::create_dir(&archive).unwrap();
+        let active = PinnedParent::open(&sessions).unwrap();
+        let archived = PinnedParent::open(&archive).unwrap();
+        let source = OsStr::new("active.jsonl");
+        let destination = OsStr::new("archived.jsonl");
+        fs::write(sessions.join(source), b"original").unwrap();
+
+        active
+            .move_child_if_absent(source, &archived, destination)
+            .unwrap();
+        assert!(!sessions.join(source).exists());
+        assert_eq!(fs::read(archive.join(destination)).unwrap(), b"original");
+
+        fs::write(sessions.join(source), b"concurrent").unwrap();
+        let error = archived
+            .move_child_if_absent(destination, &active, source)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(sessions.join(source)).unwrap(), b"concurrent");
+        assert_eq!(fs::read(archive.join(destination)).unwrap(), b"original");
+    }
+
+    #[test]
     fn pinned_rename_handles_directories_without_replacing_a_concurrent_child() {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("parent");
@@ -316,12 +344,33 @@ impl PinnedParent {
         source: &OsStr,
         destination: &OsStr,
     ) -> io::Result<()> {
+        self.move_child_if_absent(source, self, destination)
+    }
+
+    pub(crate) fn move_child_if_absent(
+        &self,
+        source: &OsStr,
+        destination_parent: &Self,
+        destination: &OsStr,
+    ) -> io::Result<()> {
         validate_name(source)?;
         validate_name(destination)?;
-        self.verify_location()?;
-        rename_noreplace_at(self, source, destination)?;
-        self.verify_location()?;
-        sync_directory_handle(&self.directory)
+        let verify_locations = || -> io::Result<()> {
+            self.verify_location()?;
+            if !std::ptr::eq(self, destination_parent) {
+                destination_parent.verify_location()?;
+            }
+            Ok(())
+        };
+        verify_locations()?;
+        rename_noreplace_at(self, source, destination_parent, destination)?;
+        verify_locations()?;
+        // Persist the new entry before the removal from the source directory.
+        destination_parent.sync()?;
+        if self.identity != destination_parent.identity {
+            self.sync()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -644,13 +693,13 @@ fn replace_at(parent: &PinnedParent, source: &OsStr, destination: &OsStr) -> io:
 fn rename_noreplace_at(
     parent: &PinnedParent,
     source: &OsStr,
+    destination_parent: &PinnedParent,
     destination: &OsStr,
 ) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
-    parent.verify_location()?;
     let source = windows_api_path(&parent.path.join(source));
-    let destination = windows_api_path(&parent.path.join(destination));
+    let destination = windows_api_path(&destination_parent.path.join(destination));
     let moved = unsafe {
         MoveFileExW(
             source.as_ptr(),
@@ -824,6 +873,7 @@ fn replace_at(parent: &PinnedParent, source: &OsStr, destination: &OsStr) -> io:
 fn rename_noreplace_at(
     parent: &PinnedParent,
     source: &OsStr,
+    destination_parent: &PinnedParent,
     destination: &OsStr,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -833,7 +883,7 @@ fn rename_noreplace_at(
         libc::renameat2(
             parent.directory.as_raw_fd(),
             source.as_ptr(),
-            parent.directory.as_raw_fd(),
+            destination_parent.directory.as_raw_fd(),
             destination.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -849,6 +899,7 @@ fn rename_noreplace_at(
 fn rename_noreplace_at(
     parent: &PinnedParent,
     source: &OsStr,
+    destination_parent: &PinnedParent,
     destination: &OsStr,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -858,7 +909,7 @@ fn rename_noreplace_at(
         libc::renameatx_np(
             parent.directory.as_raw_fd(),
             source.as_ptr(),
-            parent.directory.as_raw_fd(),
+            destination_parent.directory.as_raw_fd(),
             destination.as_ptr(),
             libc::RENAME_EXCL,
         )
@@ -882,6 +933,7 @@ fn rename_noreplace_at(
 fn rename_noreplace_at(
     _parent: &PinnedParent,
     _source: &OsStr,
+    _destination_parent: &PinnedParent,
     _destination: &OsStr,
 ) -> io::Result<()> {
     Err(io::Error::new(

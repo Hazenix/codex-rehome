@@ -1,7 +1,7 @@
 use crate::core::{
     discovery::{
-        associated_project_id, conversation_classification, discover_codex, is_compressed_rollout,
-        StateDatabaseSnapshot,
+        associated_project_id, conversation_classification, conversation_title, discover_codex,
+        is_compressed_rollout, StateDatabaseSnapshot,
     },
     error::{ErrorCode, RehomeError},
     exclusions::is_forbidden,
@@ -1082,35 +1082,22 @@ fn stage_conversations(
         let session_value = staged_session.fields;
         let content_hash = staged_payload.hash.clone();
         payloads.insert(archive_path.clone(), staged_payload)?;
-        let mut metadata = selection
-            .index
-            .by_id
-            .get(&task_id)
-            .unwrap_or(&session_value)
-            .clone();
-        if let Some(current) = selection
+        let index = selection.index.by_id.get(&task_id);
+        let current = selection
             .current_threads
-            .and_then(|rows| rows.get(&task_id))
+            .and_then(|rows| rows.get(&task_id));
+        let mut metadata = index.unwrap_or(&session_value).clone();
+        if let Some(cwd) = current
+            .and_then(|row| row.get("cwd"))
+            .filter(|value| value.as_str().is_some_and(|path| !path.is_empty()))
         {
-            if let Some(name) = current
-                .get("name")
-                .filter(|value| value.as_str().is_some_and(|name| !name.trim().is_empty()))
-            {
-                metadata["name"] = name.clone();
-            }
-            if let Some(cwd) = current
-                .get("cwd")
-                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-            {
-                metadata["cwd"] = cwd.clone();
-            }
+            metadata["cwd"] = cwd.clone();
         }
         let metadata = &metadata;
         conversations.push(ConversationEntry {
             task_id,
             project_id: associated_project_id(metadata, &session_value, selection.projects),
-            title: metadata_string(metadata, &["name", "title", "thread_name"])
-                .or_else(|| metadata_string(&session_value, &["title", "thread_name"]))
+            title: conversation_title(current, index, &session_value)
                 .unwrap_or_else(|| "Imported conversation".to_owned()),
             updated_at: metadata_string(metadata, &["updated_at", "timestamp"])
                 .or_else(|| metadata_string(&session_value, &["updated_at", "timestamp"]))
@@ -1691,6 +1678,10 @@ fn write_archive_atomically(
         writer.finish().map_err(zip_package_error)?;
     }
     temporary.as_file().sync_all().map_err(io_package_error)?;
+    // 各文件分别合规时，合计的规划元数据仍可能超限。替换旧包前按接收端规则检查完整临时包。
+    if replace_existing {
+        inspect_package(temporary.path())?;
+    }
     publish_archive(temporary.path(), output_path, replace_existing)
         .map_err(|error| archive_output_io_error(error, "could not atomically publish package"))?;
     drop(temporary);
@@ -3010,6 +3001,28 @@ mod archive_entry_tests {
             assert!(error.message.contains(&staging.display().to_string()));
         }
         validate_staging_location(&root.join("separate-stage"), &output, &[project], &codex)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_archive_verification_preserves_previous_package(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let staging = tempfile::tempdir()?;
+        let destination = tempfile::tempdir()?;
+        let existing = destination.path().join("previous.rehome");
+        fs::write(&existing, b"previous package")?;
+        // 模拟暂存完成后，ZIP 内容无法通过接收端校验的情况。
+        write_staged_bytes(staging.path(), "checksums.sha256", b"")?;
+        write_staged_bytes(staging.path(), "manifest.json", b"{}")?;
+        let error =
+            write_archive_atomically(staging.path(), &existing, &PayloadCollection::new()?, true)
+                .unwrap_err();
+        assert!(
+            error.message.contains("manifest.json is invalid"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&existing)?, b"previous package");
+        assert_eq!(fs::read_dir(destination.path())?.count(), 1);
         Ok(())
     }
 

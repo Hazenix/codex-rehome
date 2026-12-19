@@ -261,11 +261,12 @@ pub fn discover_codex_with_context(
         "generated-image",
     );
 
+    let source_device_id = installation_namespace(&codex_home);
     Ok(CodexInventory {
         codex_home,
         source_os: current_source_os(),
         source_arch: env::consts::ARCH.to_owned(),
-        source_device_id: Uuid::nil(),
+        source_device_id,
         counts: ContentCounts {
             projects: projects.len() as u64,
             project_files: 0,
@@ -355,6 +356,19 @@ fn codex_home_not_found() -> RehomeError {
     )
 }
 
+// 仅导出按 ReHome 用途派生的标识，避免把 Codex 的原始安装 ID 带到另一台电脑。
+fn installation_namespace(home: &Path) -> Uuid {
+    let path = home.join("installation_id");
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 64) {
+        return Uuid::nil();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| Uuid::parse_str(text.trim()).ok())
+        .map(|id| Uuid::new_v5(&id, b"codex-rehome/project-mappings"))
+        .unwrap_or_default()
+}
+
 fn discovered_projects(paths: &[PathBuf]) -> Vec<ProjectEntry> {
     paths
         .iter()
@@ -378,6 +392,29 @@ fn discovered_projects(paths: &[PathBuf]) -> Vec<ProjectEntry> {
             }
         })
         .collect()
+}
+
+pub(crate) fn conversation_title(
+    current: Option<&Value>,
+    index: Option<&Value>,
+    session: &Value,
+) -> Option<String> {
+    let title = |row: &Value, field: &str| {
+        row.get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let from_row = |row: &Value| {
+        ["name", "title", "thread_name"]
+            .iter()
+            .find_map(|key| title(row, key))
+    };
+    current
+        .and_then(|row| title(row, "name"))
+        .or_else(|| index.and_then(from_row))
+        .or_else(|| current.and_then(|row| title(row, "title")))
+        .or_else(|| from_row(session))
 }
 
 fn discovered_conversations(
@@ -430,12 +467,6 @@ fn discovered_conversations(
         let task_id = session.task_id;
         let mut metadata = index.get(&task_id).unwrap_or(&session.fields).clone();
         if let Some(current) = current_threads.get(&task_id) {
-            if let Some(name) = current
-                .get("name")
-                .filter(|value| value.as_str().is_some_and(|name| !name.trim().is_empty()))
-            {
-                metadata["name"] = name.clone();
-            }
             if let Some(cwd) = current
                 .get("cwd")
                 .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
@@ -458,8 +489,11 @@ fn discovered_conversations(
             }
         };
         let classification = conversation_classification(&session.fields);
-        let indexed_title = metadata_string(metadata, &["name", "title", "thread_name"])
-            .or_else(|| metadata_string(&session.fields, &["title", "thread_name"]));
+        let indexed_title = conversation_title(
+            current_threads.get(&task_id),
+            index.get(&task_id),
+            &session.fields,
+        );
         let title = indexed_title
             .filter(|title| title != "Codex conversation")
             .or_else(|| {
@@ -1495,6 +1529,39 @@ fn portable_project_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_namespace_is_stable_and_not_the_codex_installation_id() {
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let path = root.path().join("installation_id");
+        std::fs::write(&path, id.to_string()).unwrap();
+        let source = super::installation_namespace(root.path());
+        assert_ne!(source, id);
+        assert_ne!(source, uuid::Uuid::nil());
+        assert_eq!(source, super::installation_namespace(root.path()));
+        std::fs::write(&path, uuid::Uuid::new_v4().to_string()).unwrap();
+        assert_ne!(source, super::installation_namespace(root.path()));
+    }
+
+    #[test]
+    fn title_falls_back_from_blank_names_to_index_database_and_rollout() {
+        let db = serde_json::json!({"name":" ", "title":"database"});
+        let index = serde_json::json!({"name":"", "thread_name":"index"});
+        let session = serde_json::json!({"title":"rollout"});
+        assert_eq!(
+            super::conversation_title(Some(&db), Some(&index), &session).as_deref(),
+            Some("index")
+        );
+        assert_eq!(
+            super::conversation_title(Some(&db), None, &session).as_deref(),
+            Some("database")
+        );
+        assert_eq!(
+            super::conversation_title(None, None, &session).as_deref(),
+            Some("rollout")
+        );
+    }
+
     use super::{collect_child_paths, portable_project_name, read_session_metadata_file};
     use crate::core::session::{metadata_string, parse_session_metadata};
     use std::{

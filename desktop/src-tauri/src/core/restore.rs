@@ -379,6 +379,14 @@ fn verify_restore(
                 }),
         )
     })?;
+    let sessions_valid = sessions_valid
+        && plan
+            .operations
+            .iter()
+            .filter(|operation| operation.action == ChangeKind::MoveFrom)
+            .try_fold(true, |valid, operation| {
+                Ok::<_, RehomeError>(valid && hash_optional_file(&operation.target)?.is_none())
+            })?;
     let bridge = verify_bridge_metadata(plan, verified)?;
     let forbidden_files_absent = current.preview.forbidden_files_total == 0;
     let project_files_valid = verify_project_files(plan, verified)?;
@@ -511,7 +519,8 @@ fn verify_bridge_metadata(
             index_rows
                 .get(&session.target_task_id.to_string())
                 .is_some_and(|row| {
-                    row.get("rollout_path").and_then(Value::as_str) == session.target.to_str()
+                    row.get("rollout_path").and_then(Value::as_str)
+                        == super::rollout::logical_path(&session.target).to_str()
                 })
         });
     }
@@ -538,7 +547,9 @@ fn verify_bridge_metadata(
         sqlite_valid = plan.sessions.iter().all(|session| {
             sqlite_rows
                 .get(&session.target_task_id.to_string())
-                .is_some_and(|(_, rollout, _)| rollout.as_deref() == session.target.to_str())
+                .is_some_and(|(_, rollout, _)| {
+                    rollout.as_deref() == super::rollout::logical_path(&session.target).to_str()
+                })
         });
         for session in &plan.sessions {
             let payload = verified.session_payload(&session.package_source)?;
@@ -566,7 +577,7 @@ fn verify_bridge_metadata(
         if expected_project_paths.is_empty() {
             continue;
         }
-        let session_file = fs::File::open(&session.target).map_err(|error| {
+        let session_file = crate::core::rollout::open(&session.target).map_err(|error| {
             restore_failed(format!(
                 "could not read restored session for verification: {error}"
             ))

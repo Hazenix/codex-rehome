@@ -343,6 +343,7 @@ mod tests {
             first_package,
             PathBuf::from("C:\\projects"),
             PathBuf::from("C:\\backups"),
+            Default::default(),
         );
         assert!(state
             .resolve_restore_locations(second_package, destinations)

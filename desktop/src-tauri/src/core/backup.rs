@@ -773,7 +773,9 @@ fn mutable_targets(
     for operation in &plan.operations {
         let writable = matches!(
             operation.action,
-            crate::core::models::ChangeKind::Add | crate::core::models::ChangeKind::Update
+            crate::core::models::ChangeKind::Add
+                | crate::core::models::ChangeKind::Update
+                | crate::core::models::ChangeKind::MoveFrom
         );
         if writable != operation.rollback_required {
             return Err(restore_failed(

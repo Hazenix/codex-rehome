@@ -96,7 +96,12 @@ pub(crate) fn current_threads(database: &Path) -> Result<BTreeMap<Uuid, Value>, 
     } else {
         "NULL"
     };
-    let sql = format!("SELECT id,cwd,{project_column},{name_column} FROM threads");
+    let title_column = if has_column(&db, "threads", "title")? {
+        "title"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT id,cwd,{project_column},{name_column},{title_column} FROM threads");
     let mut stmt = db.prepare(&sql).map_err(failure)?;
     let rows = stmt
         .query_map([], |r| {
@@ -105,18 +110,22 @@ pub(crate) fn current_threads(database: &Path) -> Result<BTreeMap<Uuid, Value>, 
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(failure)?;
     let mut result = BTreeMap::new();
     for row in rows {
-        let (id, cwd, project, name) = row.map_err(failure)?;
+        let (id, cwd, project, name, title) = row.map_err(failure)?;
         let Ok(id) = Uuid::parse_str(&id) else {
             continue;
         };
         let mut value = json!({"cwd":cwd});
         if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
             value["name"] = Value::String(name);
+        }
+        if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+            value["title"] = Value::String(title);
         }
         if let Some(project) = project {
             if let Some(d) = descriptor(&db, &project)? {
@@ -178,19 +187,7 @@ pub(crate) fn prepare_import(
         None
     };
     let id = reused.clone().unwrap_or_else(|| target_id(source));
-    let thread = row
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("project member has no thread identity"))?;
-    let existing: Option<Option<String>> = db
-        .query_row(
-            "SELECT project_id FROM threads WHERE id=?1",
-            [thread],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(failure)?;
-    if existing.flatten().is_some_and(|old| old != id) {
+    if has_assignment_conflict(db, row, &id)? {
         return Err(failure("existing conversation belongs to a different target project; its assignment was preserved"));
     }
     if reused.is_some() {
@@ -457,20 +454,39 @@ pub(crate) fn expected_target_id(
     Ok(Some(target_id(source)))
 }
 
+/// Preview and apply must agree on when a native project assignment is protected.
+pub(crate) fn has_assignment_conflict(
+    db: &Connection,
+    row: &Map<String, Value>,
+    expected: &str,
+) -> Result<bool, RehomeError> {
+    Ok(current_assignment(db, row)?.is_some_and(|old| old != expected))
+}
+
+fn current_assignment(
+    db: &Connection,
+    row: &Map<String, Value>,
+) -> Result<Option<String>, RehomeError> {
+    let thread = row
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("project member has no thread identity"))?;
+    let project = db
+        .query_row(
+            "SELECT project_id FROM threads WHERE id=?1",
+            [thread],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(failure)?;
+    Ok(project.flatten())
+}
+
 pub(crate) fn verify_member(db: &Connection, row: &Map<String, Value>) -> Result<(), RehomeError> {
     let Some(expected) = row.get("project_id").and_then(Value::as_str) else {
         return Ok(());
     };
-    let id = row
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("missing project member"))?;
-    let actual: Option<String> = db
-        .query_row("SELECT project_id FROM threads WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
-        .map_err(failure)?;
-    if actual.as_deref() != Some(expected) {
+    if current_assignment(db, row)?.as_deref() != Some(expected) {
         return Err(failure(
             "restored conversation project membership did not verify",
         ));
@@ -483,51 +499,16 @@ pub(crate) fn verify_restored(
     db: &Connection,
     row: &Map<String, Value>,
 ) -> Result<bool, RehomeError> {
-    let Some(d) = row.get(DESCRIPTOR) else {
+    let Some(expected) = expected_target_id(db, row)? else {
         return Ok(true);
     };
-    if !has_column(db, "threads", "project_id")? {
-        return Ok(true);
-    }
-    let source = d
-        .get("source_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("missing source project"))?;
-    let roots = d
-        .get("workspace_roots")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("invalid project roots"))?;
-    let owned_roots = roots
-        .iter()
-        .map(|root| {
-            root.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| invalid("invalid project root"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let expected = if d.get("bind_existing").and_then(Value::as_bool) == Some(true) {
-        matching_target_project(db, &owned_roots)?.unwrap_or_else(|| target_id(source))
-    } else {
-        target_id(source)
-    };
-    let id = row
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("missing project member"))?;
-    let actual: Option<String> = db
-        .query_row("SELECT project_id FROM threads WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(failure)?
-        .flatten();
-    if actual.as_deref() != Some(&expected) {
+    if current_assignment(db, row)?.as_deref() != Some(&expected) {
         return Ok(false);
     }
     let Some(saved) = descriptor(db, &expected)? else {
         return Ok(false);
     };
-    let roots = d
+    let roots = row[DESCRIPTOR]
         .get("workspace_roots")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("invalid project roots"))?;

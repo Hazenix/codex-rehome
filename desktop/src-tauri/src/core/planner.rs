@@ -1,13 +1,15 @@
 use crate::core::{
+    attachments, bridge,
     error::{ErrorCode, RehomeError},
     history_export::HISTORY_SOURCE,
     models::{
-        BridgeVerificationRequirements, ChangeKind, FileConflictResolution, PackagePreview,
-        PlannedOperation, PlannedSession, ProjectEntry, ReferenceRewrite, ReferenceRewriteKind,
-        RestorePlan, SessionAction, SourceOs, TargetInventory,
+        BridgeVerificationRequirements, ChangeKind, FileConflictResolution, PackageMode,
+        PackagePreview, PlannedOperation, PlannedSession, ProjectEntry, ReferenceRewrite,
+        ReferenceRewriteKind, RestorePlan, SessionAction, SourceOs, TargetInventory,
     },
     package::{inspect_package_for_planning, VerifiedPackage, VerifiedPayload},
     paths::normalize_entry,
+    projects,
     session::{parse_session_metadata, session_history_mode},
     session_stream::SessionPayload,
 };
@@ -243,6 +245,12 @@ pub fn build_restore_plan_with_options(
         }
     }
 
+    let thread_database = if payloads.contains_key(THREAD_METADATA_SOURCE) {
+        find_state_database(&target.codex_home)?
+    } else {
+        None
+    };
+    let metadata_check = SessionMetadataCheck::open(&verified, thread_database.as_deref())?;
     for id in order {
         let conversation = by_id[&id];
         if let Some(parent) = lineage[&id].filter(|parent| deferred_ids.contains(parent)) {
@@ -341,26 +349,61 @@ pub fn build_restore_plan_with_options(
                 to: offset.to_string(),
             });
         }
+        // 归档和取消归档不一定会改变正文。Codex 会按文件所在目录重新判断归档状态。
+        let relocate = package.manifest.mode == PackageMode::SessionsOnly
+            && target_conversations
+                .get(&source_task_id)
+                .is_some_and(|existing| {
+                    existing
+                        .archive_path
+                        .starts_with("codex/archived_sessions/")
+                        != conversation
+                            .archive_path
+                            .starts_with("codex/archived_sessions/")
+                });
+        let destination = if relocate {
+            if super::rollout::is_compressed(&existing_target) {
+                original_target.with_extension("jsonl.zst")
+            } else {
+                original_target.clone()
+            }
+        } else {
+            existing_target.clone()
+        };
         let mut base_rewrites = conversation_rewrites(
             &verified,
             conversation,
             &package.manifest.projects,
             &project_targets,
             None,
-            &existing_target,
+            &destination,
             &target.codex_home,
         )?;
         base_rewrites.extend(lineage_rewrites.iter().cloned());
         let base_hash =
             rewritten_content_hash(source_bytes, &base_rewrites, &conversation.archive_path)?;
         let existing_state = target_state(&existing_target, target.target_os)?;
-        if options.defer_conflicting_conversations
-            && match &existing_state {
+        // The rollout can be unchanged while a local project assignment or attachment
+        // was edited. Decide before processing descendants so they follow this decision.
+        let destination_occupied = relocate
+            && (!matches!(
+                target_state(&original_target, target.target_os)?,
+                TargetState::Missing
+            ) || !matches!(
+                target_state(
+                    &original_target.with_extension("jsonl.zst"),
+                    target.target_os
+                )?,
+                TargetState::Missing
+            ));
+        let conflicts = destination_occupied
+            || match &existing_state {
                 TargetState::Missing => false,
-                TargetState::File(hash) => !hash.eq_ignore_ascii_case(&base_hash),
+                TargetState::File(hash) => !session_matches(&existing_target, hash, &base_hash)?,
                 TargetState::Other => true,
             }
-        {
+            || metadata_check.has_conflict(id, id, &base_rewrites)?;
+        if conflicts && options.defer_conflicting_conversations {
             deferred_ids.insert(id);
             deferred_conversations.push(super::models::DeferredConversation {
                 task_id: id,
@@ -370,6 +413,7 @@ pub fn build_restore_plan_with_options(
             consumed.insert(conversation.archive_path.clone());
             continue;
         }
+        let mut move_from = None;
         let (
             action,
             target_task_id,
@@ -380,27 +424,46 @@ pub fn build_restore_plan_with_options(
             expected_final_content_hash,
             selected_rewrites,
         ) = match existing_state {
-            TargetState::File(hash) if hash.eq_ignore_ascii_case(&base_hash) => (
+            TargetState::File(hash) if !conflicts && relocate => {
+                move_from = Some(PlannedOperation {
+                    package_source: conversation.archive_path.clone(),
+                    target: existing_target,
+                    expected_previous_hash: Some(hash.clone()),
+                    action: ChangeKind::MoveFrom,
+                    rollback_required: true,
+                });
+                (
+                    SessionAction::Relocate,
+                    source_task_id,
+                    conversation.title.clone(),
+                    destination,
+                    None,
+                    ChangeKind::Add,
+                    hash,
+                    base_rewrites,
+                )
+            }
+            TargetState::File(hash) if !conflicts => (
                 SessionAction::Skip,
                 source_task_id,
                 conversation.title.clone(),
                 existing_target,
-                Some(hash),
+                Some(hash.clone()),
                 ChangeKind::Unchanged,
-                base_hash,
+                hash,
                 base_rewrites,
             ),
-            TargetState::Missing => (
+            TargetState::Missing if !conflicts => (
                 SessionAction::Import,
                 source_task_id,
                 conversation.title.clone(),
-                existing_target,
+                original_target,
                 None,
                 ChangeKind::Add,
                 base_hash,
                 base_rewrites,
             ),
-            TargetState::File(_) | TargetState::Other => plan_branch_session(
+            _ => plan_branch_session(
                 package.manifest.package_id,
                 conversation,
                 source_bytes,
@@ -414,6 +477,7 @@ pub fn build_restore_plan_with_options(
                 &target.codex_home,
                 target.target_os,
                 &lineage_rewrites,
+                &metadata_check,
             )?,
         };
         mapped_ids.insert(source_task_id, target_task_id);
@@ -441,6 +505,7 @@ pub fn build_restore_plan_with_options(
             action: change,
             rollback_required,
         });
+        operations.extend(move_from);
         sessions.push(PlannedSession {
             package_source: conversation.archive_path.clone(),
             target: target_path,
@@ -454,6 +519,7 @@ pub fn build_restore_plan_with_options(
         consumed.insert(conversation.archive_path.clone());
     }
 
+    drop(metadata_check);
     for source in [SESSION_INDEX_SOURCE, THREAD_METADATA_SOURCE, HISTORY_SOURCE] {
         if payloads.contains_key(source) {
             consumed.insert(source.to_owned());
@@ -504,6 +570,7 @@ pub fn build_restore_plan_with_options(
                 target_path,
                 bytes,
                 &planned_rewrites,
+                &sessions,
                 all_sessions_skipped,
                 target.target_os,
             )? {
@@ -511,7 +578,7 @@ pub fn build_restore_plan_with_options(
             }
         }
         if payloads.contains_key(THREAD_METADATA_SOURCE) {
-            let target_path = find_state_database(&target.codex_home)?.ok_or_else(|| {
+            let target_path = thread_database.ok_or_else(|| {
                 RehomeError::new(
                     ErrorCode::CodexNotFound,
                     "target Codex state database was not found",
@@ -870,6 +937,7 @@ fn plan_index_merge(
     target: PathBuf,
     bytes: &[u8],
     rewrites: &[ReferenceRewrite],
+    sessions: &[PlannedSession],
     all_sessions_skipped: bool,
     target_os: SourceOs,
 ) -> Result<Option<PlannedOperation>, RehomeError> {
@@ -877,7 +945,7 @@ fn plan_index_merge(
     if let TargetState::File(hash) = &state {
         let desired = rewrite_jsonl_payload(bytes, rewrites, source)?;
         let current = read_hashed_target(&target, hash)?;
-        if all_sessions_skipped && jsonl_metadata_contains(&current, &desired)? {
+        if all_sessions_skipped && jsonl_metadata_contains(&current, &desired, sessions)? {
             return Ok(None);
         }
     }
@@ -945,6 +1013,27 @@ fn classify_target_state(
         ),
         TargetState::Other => (ChangeKind::Conflict, None),
     }
+}
+
+// 比较会话正文时解压，写入前的并发检查仍使用磁盘文件的原始摘要。
+fn session_matches(
+    path: &Path,
+    disk_hash: &str,
+    expected_content_hash: &str,
+) -> Result<bool, RehomeError> {
+    if !super::rollout::is_compressed(path) {
+        return Ok(disk_hash.eq_ignore_ascii_case(expected_content_hash));
+    }
+    let mut decoded = super::rollout::open(path).map_err(|error| {
+        restore_failed(format!("could not open compressed target session: {error}"))
+    })?;
+    let mut hash = Sha256::new();
+    io::copy(&mut decoded, &mut hash).map_err(|error| {
+        restore_failed(format!(
+            "could not decode compressed target session: {error}"
+        ))
+    })?;
+    Ok(format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected_content_hash))
 }
 
 fn target_state(path: &Path, target_os: SourceOs) -> Result<TargetState, RehomeError> {
@@ -1078,6 +1167,79 @@ fn target_path_text(path: &Path) -> Result<&str, RehomeError> {
     })
 }
 
+/// One read-only connection and one keyed lookup per batch, including candidate copies.
+#[derive(Default)]
+struct SessionMetadataCheck {
+    database: Option<Connection>,
+    rows: HashMap<String, serde_json::Value>,
+}
+
+impl SessionMetadataCheck {
+    fn open(verified: &VerifiedPackage, database: Option<&Path>) -> Result<Self, RehomeError> {
+        let (Some(path), Some(bytes)) = (
+            database,
+            verified.planning_payloads.get(THREAD_METADATA_SOURCE),
+        ) else {
+            return Ok(Self::default());
+        };
+        if verified.preview.manifest.mode != PackageMode::SessionsOnly {
+            return Ok(Self::default());
+        }
+        let mut rows = HashMap::new();
+        for value in metadata_rows(bytes, THREAD_METADATA_SOURCE)? {
+            if value.get(projects::DESCRIPTOR).is_none()
+                && value.get(attachments::DESCRIPTOR).is_none()
+            {
+                continue;
+            }
+            let id = metadata_id(&value).ok_or_else(|| {
+                package_invalid("thread metadata row is missing its conversation ID")
+            })?;
+            if rows.insert(id.to_owned(), value).is_some() {
+                return Err(package_invalid(
+                    "thread metadata contains duplicate conversation IDs",
+                ));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(Self::default());
+        }
+        bridge::reject_hard_linked_sqlite(path)?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+            |error| restore_failed(format!("could not inspect target thread metadata: {error}")),
+        )?;
+        Ok(Self {
+            database: Some(db),
+            rows,
+        })
+    }
+
+    fn has_conflict(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        rewrites: &[ReferenceRewrite],
+    ) -> Result<bool, RehomeError> {
+        let (Some(db), Some(value)) = (&self.database, self.rows.get(&source.to_string())) else {
+            return Ok(false);
+        };
+        let mut row = value
+            .as_object()
+            .expect("indexed thread metadata row")
+            .clone();
+        row.insert("id".into(), target.to_string().into());
+        if let Some(descriptor) = row.get_mut(projects::DESCRIPTOR) {
+            bridge::map_project_roots(descriptor, rewrites)?;
+            if let Some(expected) = projects::expected_target_id(db, &row)? {
+                if projects::has_assignment_conflict(db, &row, &expected)? {
+                    return Ok(true);
+                }
+            }
+        }
+        attachments::has_record_conflict(db, &row, rewrites)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_branch_session(
     package_id: Uuid,
@@ -1093,6 +1255,7 @@ fn plan_branch_session(
     codex_home: &Path,
     target_os: SourceOs,
     lineage_rewrites: &[ReferenceRewrite],
+    metadata_check: &SessionMetadataCheck,
 ) -> Result<SessionDecision, RehomeError> {
     let title = format!("{} · ReHome", conversation.title);
     for attempt in 0_u32.. {
@@ -1100,41 +1263,11 @@ fn plan_branch_session(
         if source_ids.contains(&candidate) || planned_ids.contains(&candidate) {
             continue;
         }
-        if let Some(existing) = target_conversations.get(&candidate) {
-            let existing_target = codex_target_path(codex_home, &existing.archive_path, target_os)?;
-            let mut candidate_rewrites = conversation_rewrites(
-                verified,
-                conversation,
-                projects,
-                project_targets,
-                Some((candidate, &title)),
-                &existing_target,
-                codex_home,
-            )?;
-            candidate_rewrites.extend_from_slice(lineage_rewrites);
-            let expected_hash = rewritten_content_hash(
-                source_bytes,
-                &candidate_rewrites,
-                &conversation.archive_path,
-            )?;
-            if let TargetState::File(hash) = target_state(&existing_target, target_os)? {
-                if hash.eq_ignore_ascii_case(&expected_hash) {
-                    return Ok((
-                        SessionAction::Skip,
-                        candidate,
-                        title,
-                        existing_target,
-                        Some(hash),
-                        ChangeKind::Unchanged,
-                        expected_hash,
-                        candidate_rewrites,
-                    ));
-                }
-            }
-            continue;
-        }
-
-        let candidate_target = branch_session_target(original_target, candidate, target_os)?;
+        let existing = target_conversations.get(&candidate);
+        let candidate_target = match existing {
+            Some(chat) => codex_target_path(codex_home, &chat.archive_path, target_os)?,
+            None => branch_session_target(original_target, candidate, target_os)?,
+        };
         let mut candidate_rewrites = conversation_rewrites(
             verified,
             conversation,
@@ -1145,6 +1278,9 @@ fn plan_branch_session(
             codex_home,
         )?;
         candidate_rewrites.extend_from_slice(lineage_rewrites);
+        if metadata_check.has_conflict(conversation.task_id, candidate, &candidate_rewrites)? {
+            continue;
+        }
         let expected_hash = rewritten_content_hash(
             source_bytes,
             &candidate_rewrites,
@@ -1152,7 +1288,7 @@ fn plan_branch_session(
         )?;
         let state = target_state(&candidate_target, target_os)?;
         if let TargetState::File(hash) = &state {
-            if hash.eq_ignore_ascii_case(&expected_hash) {
+            if session_matches(&candidate_target, hash, &expected_hash)? {
                 return Ok((
                     SessionAction::Skip,
                     candidate,
@@ -1160,10 +1296,13 @@ fn plan_branch_session(
                     candidate_target,
                     Some(hash.clone()),
                     ChangeKind::Unchanged,
-                    expected_hash,
+                    hash.clone(),
                     candidate_rewrites,
                 ));
             }
+        }
+        if existing.is_some() {
+            continue;
         }
         let (change, previous) = classify_target_state(&state, &expected_hash, None);
         return Ok((
@@ -1226,7 +1365,7 @@ fn conversation_rewrites(
         &mut rewrites,
         planning_payloads,
         conversation.task_id,
-        target_session,
+        &super::rollout::logical_path(target_session),
     )?;
     if let Some(bytes) = planning_payloads.get(crate::core::attachments::SOURCE) {
         for rewrite in crate::core::attachments::rewrites(bytes, conversation, target_codex_home)? {
@@ -1574,7 +1713,7 @@ fn is_windows_path(path: &str) -> bool {
 // Parse using the source path's syntax, not the host OS. In particular a Unix
 // backslash is a literal name, Windows comparisons ignore ASCII case, and a
 // sibling with a matching text prefix is not a descendant. Reject traversal.
-fn workspace_relative_parts(path: &str, base: &str) -> Option<Vec<String>> {
+pub(crate) fn workspace_relative_parts(path: &str, base: &str) -> Option<Vec<String>> {
     let windows = is_windows_path(base);
     if windows != is_windows_path(path) || !looks_like_absolute_path(path) {
         return None;
@@ -1641,16 +1780,26 @@ fn ensure_target_hash(path: &Path, expected_hash: &str) -> Result<(), RehomeErro
     Ok(())
 }
 
-fn jsonl_metadata_contains(current: &[u8], desired: &[u8]) -> Result<bool, RehomeError> {
+fn jsonl_metadata_contains(
+    current: &[u8],
+    desired: &[u8],
+    sessions: &[PlannedSession],
+) -> Result<bool, RehomeError> {
     let (desired, _) = jsonl_metadata_by_id(desired, true)?;
     let (current, current_has_duplicates) = jsonl_metadata_by_id(current, false)?;
     if current_has_duplicates {
         return Ok(false);
     }
-    Ok(desired.iter().all(|(id, desired_value)| {
-        current
-            .get(id)
-            .is_some_and(|current_value| metadata_fields_match(current_value, desired_value))
+    // Codex 的精简索引可能省略 rollout_path。比较最终路径才能识别目标端压缩或移动后的旧索引。
+    Ok(sessions.iter().all(|session| {
+        let id = session.target_task_id.to_string();
+        current.get(&id).is_some_and(|row| {
+            row.get("rollout_path").and_then(serde_json::Value::as_str)
+                == super::rollout::logical_path(&session.target).to_str()
+                && desired
+                    .get(&id)
+                    .is_some_and(|value| metadata_fields_match(row, value))
+        })
     }))
 }
 
@@ -2409,6 +2558,36 @@ fn restore_failed(message: impl Into<String>) -> RehomeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimal_index_requires_the_current_logical_rollout_path() {
+        let id = Uuid::new_v4();
+        let session = PlannedSession {
+            package_source: "codex/archived_sessions/test.jsonl".into(),
+            target: "archived_sessions/test.jsonl.zst".into(),
+            source_task_id: id,
+            target_task_id: id,
+            title: "Archived".into(),
+            source_content_hash: String::new(),
+            expected_final_content_hash: String::new(),
+            action: SessionAction::Skip,
+        };
+        let minimal = serde_json::json!({"id":id}).to_string();
+        let sessions = &[session];
+        assert!(
+            !jsonl_metadata_contains(minimal.as_bytes(), minimal.as_bytes(), sessions).unwrap()
+        );
+        for (path, expected) in [
+            ("sessions/test.jsonl", false),
+            ("archived_sessions/test.jsonl", true),
+        ] {
+            let current = serde_json::json!({"id":id,"rollout_path":path}).to_string();
+            assert_eq!(
+                jsonl_metadata_contains(current.as_bytes(), minimal.as_bytes(), sessions).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn derived_rollouts_keep_the_canonical_timestamp_filename() {

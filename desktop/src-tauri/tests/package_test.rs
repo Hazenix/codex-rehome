@@ -1133,8 +1133,34 @@ fn package_synthesizes_a_missing_selected_session_index_row() -> Result<(), Box<
         .collect::<Result<Vec<Value>, _>>()?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], THREAD_ID);
-    assert_eq!(rows[0]["thread_name"], "Imported conversation");
-    assert_eq!(rows[0]["title"], "Imported conversation");
+    let expected = "Synthetic migration thread";
+    assert_eq!(rows[0]["thread_name"], expected);
+    assert_eq!(rows[0]["title"], expected);
+    assert_eq!(
+        inspect_package(&package)?.manifest.conversations[0].title,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn package_uses_sqlite_title_when_manual_name_and_index_are_blank() -> Result<(), Box<dyn Error>> {
+    let fixture = synthetic_codex_fixture()?;
+    Connection::open(&fixture.state_db_path)?.execute_batch(
+        "ALTER TABLE threads ADD COLUMN name TEXT;
+         UPDATE threads SET name='  ', title='Database title';",
+    )?;
+    fs::write(
+        &fixture.session_index_path,
+        format!(r#"{{"id":"{THREAD_ID}","title":"","thread_name":"  "}}"#),
+    )?;
+    let directory = tempfile::tempdir()?;
+    let package = directory.path().join("database-title.rehome");
+    create_package(package_request(&fixture, package.clone()))?;
+    assert_eq!(
+        inspect_package(&package)?.manifest.conversations[0].title,
+        "Database title"
+    );
     Ok(())
 }
 

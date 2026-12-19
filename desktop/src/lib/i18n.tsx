@@ -15,6 +15,12 @@ const STORAGE_KEY = "rehome.locale";
 
 const english: Record<string, string> = {
   "只迁移会话": "Conversations only",
+  "会话迁移版": "Conversation migration edition",
+  "会话迁移版使用手动更新，不会检查上游版本。": "This edition uses manual updates and does not check for upstream releases.",
+  "迁移包未加密。如需云端中转，请先在本机加密。": "The package is unencrypted. Encrypt it locally before transferring it through cloud storage.",
+  "关联本机已有的项目目录，导入时不会复制项目文件。": "Link existing local project folders. The import will leave project files in place.",
+  "已核对 {count} 个对话": "Verified {count} conversation{plural}",
+  "{count} 个回滚项": "{count} rollback item{plural}",
   "保留项目归属；在目标电脑选择已有项目目录，不复制项目文件、Skills 或插件。": "Keep project associations and select existing project folders on the destination. Project files, Skills, and plugins are not copied.",
   "只迁移会话与项目归属，项目文件不会进入迁移包。": "Only conversations and project associations are included. Project files stay out of the package.",
   "关联已有项目目录": "Link existing project folders",
@@ -460,7 +466,7 @@ const english: Record<string, string> = {
   "本机已有会话会保留。关联的分叉会使用迁入的原对话。": "Existing local chats are kept. Related forks use the imported parent chat.",
   "其余会话可以继续导入。暂缓的会话仍保存在原迁移包中。": "You can import the remaining conversations. Deferred conversations are still in the original package.",
   "依赖的原对话已暂缓": "Required parent conversation is deferred",
-  "本机同一会话内容不同": "This computer has different content for the same conversation",
+  "本机会话内容、项目归属或附件记录不同": "Local conversation content, project assignment, or attachment records differ",
   "发现 {count} 个同名但内容不同的文件。":
     "Same-name files with different content: {count}.",
   "仍有 {count} 个无法自动处理的结构冲突。":
@@ -513,6 +519,7 @@ const english: Record<string, string> = {
   新增: "Add",
   更新: "Update",
   不变: "Unchanged",
+  移出原目录: "Move from original folder",
   保留本机: "Keep local",
   冲突: "Conflict",
   "已在 Codex 中登记": "Registered in Codex",

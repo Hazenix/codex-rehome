@@ -16,13 +16,19 @@ Move selected Codex Desktop projects, conversations, Skills, Plugins, and genera
 
 Choose **Conversations only** on export and select the chats to carry. The resulting `.rehome` file preserves the chats, archive status, supported attachments, pins, groups, manual order, and project membership. Map each referenced project to an existing folder on the target. ReHome remembers these folders for later imports. Review settings differences and conversation conflicts, then fully quit Codex before applying the import.
 
-- The preview defers conversations whose ID matches different local content, along with forks that require them. Import the other chats first, or use **Preview importing deferred chats as copies** on the preview or result screen to keep the local chats and bring in the versions from the package.
+- The preview defers conversations whose ID matches a local conversation with different content, project assignment, or attachment records, along with forks that require them. Import the other chats first, or use **Preview importing deferred chats as copies** on the preview or result screen to keep the local chats and bring in the versions from the package.
 - Projects associated with the imported chats follow their relative order from the source. Other local projects keep their positions. Shared groups with members outside the import keep the target's name and appearance.
 - The package can carry images and file attachments stored in Codex's managed directories. Paths in messages, tool output, and external file links remain references.
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Paginated history was rehearsed with Codex CLI `0.169.0-alpha.11.1` and isolated data. Before the first import, start Codex on the destination and create a test conversation to initialize its databases. Export or preview reports incompatible history schemas before changing conversation data.
+Use the desktop build from this branch. The **Conversation migration edition** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+
+The `.rehome` file contains readable conversations and attachments. Use protected local storage for transfer. If you use cloud storage, encrypt the entire file locally before uploading and decrypt it on the destination before import.
+
+Paginated history was rehearsed with Codex CLI `0.169.0-alpha.11.1` and `0.178.0-alpha.5` and isolated data. Before the first import, start Codex on the destination and create a test conversation to initialize its databases. Export or preview reports incompatible history schemas before changing conversation data.
+
+On macOS, install the development dependencies and both Rust architecture targets. From `desktop`, run `VITE_REHOME_SESSION_BUILD=1 npm run tauri build -- --target universal-apple-darwin --bundles app`. Run `python3 scripts/native-migration-smoke.py run` from the repository root to repeat the rehearsal. It uses the Codex executable bundled with ChatGPT.app, two fresh temporary profiles and a local mock response server to test native history, continuation, conflict copies, archiving and unarchiving.
 
 ## Move in three steps
 

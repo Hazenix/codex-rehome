@@ -13,7 +13,10 @@ use crate::core::{
         create_package_replacing as core_create_package_replacing,
         create_package_with_project_references_replacing, inspect_package as core_inspect_package,
     },
-    planner::{build_restore_plan_with_options as core_build_restore_plan, RestorePlanningOptions},
+    planner::{
+        build_restore_plan_with_options as core_build_restore_plan, workspace_relative_parts,
+        RestorePlanningOptions,
+    },
     restore::{
         apply_restore_by_id_observed, list_transaction_history as core_list_transaction_history,
         rollback as core_rollback, transaction_summary as core_transaction_summary,
@@ -24,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
@@ -158,7 +162,8 @@ struct Timed<T> {
     expires_at: Instant,
 }
 
-struct RestoreLocationGrant {
+#[derive(Clone)]
+pub(crate) struct RestoreLocationGrant {
     package_selection_id: Uuid,
     projects_root: PathBuf,
     backup_root: PathBuf,
@@ -307,6 +312,7 @@ impl WorkflowState {
         package_selection_id: Uuid,
         projects_root: PathBuf,
         backup_root: PathBuf,
+        project_destinations: HashMap<Uuid, PathBuf>,
     ) -> Uuid {
         let id = Uuid::new_v4();
         self.grants().restore_locations.insert(
@@ -315,7 +321,7 @@ impl WorkflowState {
                 package_selection_id,
                 projects_root,
                 backup_root,
-                project_destinations: HashMap::new(),
+                project_destinations,
             }),
         );
         id
@@ -325,7 +331,7 @@ impl WorkflowState {
         &self,
         package_selection_id: Uuid,
         id: Uuid,
-    ) -> Result<(PathBuf, PathBuf), RehomeError> {
+    ) -> Result<RestoreLocationGrant, RehomeError> {
         let mut grants = self.grants();
         grants.prune();
         let grant = grants.restore_locations.get(&id).ok_or_else(|| {
@@ -340,10 +346,7 @@ impl WorkflowState {
                 "restore locations do not belong to the selected package",
             ));
         }
-        Ok((
-            grant.value.projects_root.clone(),
-            grant.value.backup_root.clone(),
-        ))
+        Ok(grant.value.clone())
     }
 
     pub(crate) fn grant_plan(
@@ -479,9 +482,6 @@ pub async fn create_package(
 ) -> Result<Option<CreatedPackage>, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Export, state.support.clone(), move |snapshot| {
-        if !selection.include_project_files {
-            ensure_codex_desktop_is_closed()?;
-        }
         let Some(selected) = app
             .dialog()
             .file()
@@ -499,6 +499,7 @@ pub async fn create_package(
         snapshot.codex_home = Some(inventory.codex_home.clone());
         snapshot.source_os = Some(inventory.source_os);
         let references = if !selection.include_project_files {
+            ensure_codex_desktop_is_closed(&inventory.codex_home)?;
             Some(selected_project_references(&inventory, &selection)?)
         } else {
             None
@@ -583,69 +584,38 @@ pub async fn build_restore_plan(
                 let inventory = core_discover_codex(None)?;
                 snapshot.codex_home = Some(inventory.codex_home.clone());
                 let session_only = package.manifest.mode == PackageMode::SessionsOnly;
-                let mut project_destinations = HashMap::new();
-                if session_only {
-                    let mapping_file = crate::core::backup::app_data_root_path()?
-                        .join("session-project-mappings.json");
-                    let mut saved: HashMap<String, PathBuf> = fs::read(&mapping_file)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                        .unwrap_or_default();
-                    for project in &package.manifest.projects {
-                        let key = project_mapping_key(&package, project, &inventory.codex_home)?;
-                        let previous = saved
-                            .get(&key)
-                            .and_then(|path| canonical_existing_directory(path).ok())
-                            .filter(|path| saved.get(&key) == Some(path));
-                        let destination =
-                            if reuse_saved_mappings {
-                                let Some(path) = previous else {
-                                    return Ok(None);
-                                };
-                                path
-                            } else {
+                let backup_root = managed_backup_root()?;
+                let project_destinations = if session_only {
+                    let mapping_file =
+                        crate::core::backup::app_data_root_path()?.join(MAPPING_FILE);
+                    let Some(paths) =
+                        select_project_folders(
+                            &mapping_file,
+                            &package.manifest.projects,
+                            mapping_namespace(
+                                package.manifest.source_device_id,
+                                package.manifest.package_id,
+                            ),
+                            &inventory.codex_home,
+                            &backup_root,
+                            reuse_saved_mappings,
+                            |project, previous| {
                                 let mut dialog = app.dialog().file().set_parent(&window).set_title(
                                     format!("为「{}」选择本机已有的项目目录", project.name),
                                 );
                                 if let Some(path) = previous {
                                     dialog = dialog.set_directory(path);
                                 }
-                                let Some(selected) = dialog.blocking_pick_folder() else {
-                                    return Ok(None);
-                                };
-                                let path = canonical_existing_directory(&selected_path(selected)?)?;
-                                saved.insert(key, path.clone());
-                                path
-                            };
-                        project_destinations.insert(project.project_id, destination);
-                    }
-                    if !reuse_saved_mappings && !project_destinations.is_empty() {
-                        let backup_root = managed_backup_root()?;
-                        for destination in project_destinations.values() {
-                            validate_restore_location_separation(destination, &backup_root)?;
-                        }
-                        // Remember the user's folder picker choices locally for future packages.
-                        let bytes = serde_json::to_vec(&saved).map_err(|error| {
-                            RehomeError::new(ErrorCode::RestoreFailed, error.to_string())
-                        })?;
-                        let parent = crate::core::stable_fs::PinnedParent::open(
-                            backup_root
-                                .parent()
-                                .expect("managed backup root has a parent"),
-                        )
-                        .map_err(|error| {
-                            RehomeError::new(ErrorCode::RestoreFailed, error.to_string())
-                        })?;
-                        parent
-                            .replace_bytes(
-                                std::ffi::OsStr::new("session-project-mappings.json"),
-                                &bytes,
-                            )
-                            .map_err(|error| {
-                                RehomeError::new(ErrorCode::RestoreFailed, error.to_string())
-                            })?;
-                    }
-                }
+                                dialog.blocking_pick_folder().map(selected_path).transpose()
+                            },
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    paths
+                } else {
+                    HashMap::new()
+                };
                 let projects_root = if session_only || package.manifest.projects.is_empty() {
                     default_unused_projects_root(&inventory.codex_home)?
                 } else {
@@ -660,19 +630,13 @@ pub async fn build_restore_plan(
                     };
                     canonical_existing_directory(&selected_path(projects)?)?
                 };
-                let backup_root = managed_backup_root()?;
                 validate_restore_location_separation(&projects_root, &backup_root)?;
-                for destination in project_destinations.values() {
-                    validate_restore_location_separation(destination, &backup_root)?;
-                }
                 let selection_id = state.grant_restore_locations(
                     package_selection_id,
                     projects_root.clone(),
                     backup_root.clone(),
+                    project_destinations.clone(),
                 );
-                if let Some(grant) = state.grants().restore_locations.get_mut(&selection_id) {
-                    grant.value.project_destinations = project_destinations.clone();
-                }
                 Ok(Some(BuildRestorePlanResponse::Destinations {
                     selection_id,
                     target_codex_home: inventory.codex_home,
@@ -688,7 +652,12 @@ pub async fn build_restore_plan(
                 copy_conflicting_conversations,
             } => {
                 let package_path = state.resolve_package(package_selection_id)?;
-                let (projects_root, backup_root) = state
+                let RestoreLocationGrant {
+                    projects_root,
+                    backup_root,
+                    project_destinations,
+                    ..
+                } = state
                     .resolve_restore_locations(package_selection_id, destination_selection_id)?;
                 let package = core_inspect_package(&package_path)?;
                 support::capture_package(snapshot, &package);
@@ -705,12 +674,6 @@ pub async fn build_restore_plan(
                                 &crate::core::configuration::ConfigurationSummary::read(&inventory),
                             )
                         });
-                let project_destinations = state
-                    .grants()
-                    .restore_locations
-                    .get(&destination_selection_id)
-                    .map(|grant| grant.value.project_destinations.clone())
-                    .unwrap_or_default();
                 let options = RestorePlanningOptions {
                     project_destinations,
                     defer_conflicting_conversations: package.manifest.mode
@@ -750,19 +713,143 @@ pub async fn build_restore_plan(
     .await
 }
 
-fn project_mapping_key(
-    package: &PackagePreview,
-    project: &ProjectEntry,
+const MAPPING_FILE: &str = "session-project-mappings.json";
+
+fn mapping_namespace(device: Uuid, package: Uuid) -> Uuid {
+    // 旧包的设备标识可能全是零。只复用同一个包的选择，避免不同来源的同名路径串用。
+    if device.is_nil() {
+        Uuid::new_v5(&package, b"codex-rehome/package-mappings")
+    } else {
+        device
+    }
+}
+
+fn mapping_error(error: impl std::fmt::Display) -> RehomeError {
+    selection_failed(
+        ErrorCode::RestoreFailed,
+        format!("无法读取或保存项目目录映射。{error}"),
+    )
+}
+
+fn read_mapping_file(path: &Path) -> Result<Option<Vec<u8>>, RehomeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read(path).map(Some).map_err(mapping_error),
+        Ok(_) => Err(mapping_error("mapping file must be a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(mapping_error(error)),
+    }
+}
+
+fn save_project_mappings(
+    path: &Path,
+    original: Option<&[u8]>,
+    invalid: bool,
+    saved: &HashMap<String, PathBuf>,
+) -> Result<(), RehomeError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| mapping_error("missing mapping directory"))?;
+    let directory = crate::core::stable_fs::PinnedParent::open(parent).map_err(mapping_error)?;
+    let name = OsStr::new(MAPPING_FILE);
+    let bytes = serde_json::to_vec(saved).map_err(mapping_error)?;
+    // 文件夹选择可能耗时很久，不能覆盖期间由其他实例保存的选择。
+    if read_mapping_file(path)?.as_deref() != original {
+        return Err(mapping_error("目录映射已变化，请重新选择"));
+    }
+    if invalid {
+        let backup = format!("session-project-mappings.invalid-{}.json", Uuid::new_v4());
+        directory
+            .rename_child_if_absent(name, OsStr::new(&backup))
+            .map_err(mapping_error)?;
+        if read_mapping_file(&parent.join(&backup))?.as_deref() != original {
+            directory
+                .rename_child_if_absent(OsStr::new(&backup), name)
+                .map_err(mapping_error)?;
+            return Err(mapping_error("目录映射已变化，请重新选择"));
+        }
+    }
+    if invalid || original.is_none() {
+        // 备份后若已有其他实例新建映射，保留它和原备份，避免静默覆盖。
+        let temporary = format!(".session-project-mappings-{}.tmp", Uuid::new_v4());
+        let temporary = OsStr::new(&temporary);
+        directory
+            .replace_bytes(temporary, &bytes)
+            .map_err(mapping_error)?;
+        if let Err(error) = directory.rename_child_if_absent(temporary, name) {
+            let _ = directory.remove_file(temporary);
+            return Err(mapping_error(error));
+        }
+    } else {
+        directory
+            .replace_bytes(name, &bytes)
+            .map_err(mapping_error)?;
+    }
+    directory.sync().map_err(mapping_error)
+}
+
+/// 静默预览只返回有效映射。补选目录时复用其余映射，全部匹配后仍可手动重选。
+fn select_project_folders(
+    mapping_file: &Path,
+    projects: &[ProjectEntry],
+    namespace: Uuid,
     codex_home: &Path,
-) -> Result<String, RehomeError> {
-    let key = serde_json::to_vec(&(
-        package.manifest.source_device_id,
-        project.project_id,
-        &project.source_path,
-        codex_home,
-    ))
-    .map_err(|error| RehomeError::new(ErrorCode::RestoreFailed, error.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(key)))
+    backup_root: &Path,
+    preview: bool,
+    mut pick: impl FnMut(&ProjectEntry, Option<&Path>) -> Result<Option<PathBuf>, RehomeError>,
+) -> Result<Option<HashMap<Uuid, PathBuf>>, RehomeError> {
+    if projects.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let original = read_mapping_file(mapping_file)?;
+    let (mut saved, invalid) = match original.as_deref() {
+        Some(bytes) => match serde_json::from_slice::<HashMap<String, PathBuf>>(bytes) {
+            Ok(saved) => (saved, false),
+            Err(_) => (HashMap::new(), true),
+        },
+        None => (HashMap::new(), false),
+    };
+    let mut paths = HashMap::new();
+    let mut keys = HashMap::new();
+    for project in projects {
+        let bytes = serde_json::to_vec(&(
+            namespace,
+            project.project_id,
+            &project.source_path,
+            codex_home,
+        ))
+        .map_err(mapping_error)?;
+        let key = format!("{:x}", Sha256::digest(bytes));
+        if let Some(path) = saved.get(&key).filter(|path| {
+            canonical_existing_directory(path).as_ref().ok() == Some(*path)
+                && validate_restore_location_separation(path, backup_root).is_ok()
+                && validate_restore_location_separation(path, codex_home).is_ok()
+        }) {
+            paths.insert(project.project_id, path.clone());
+        }
+        keys.insert(project.project_id, key);
+    }
+    if preview {
+        return Ok((!paths.is_empty()).then_some(paths));
+    }
+    let fill_missing = paths.len() < projects.len();
+    for project in projects {
+        let previous = paths.get(&project.project_id);
+        if fill_missing && previous.is_some() {
+            continue;
+        }
+        let Some(selected) = pick(project, previous.map(PathBuf::as_path))? else {
+            return Ok(None);
+        };
+        let path = canonical_existing_directory(&selected)?;
+        validate_restore_location_separation(&path, backup_root)?;
+        if path.starts_with(codex_home) || codex_home.starts_with(&path) {
+            return Err(mapping_error("项目目录和 Codex 数据目录不能互相包含"));
+        }
+        saved.insert(keys[&project.project_id].clone(), path.clone());
+        paths.insert(project.project_id, path);
+    }
+    save_project_mappings(mapping_file, original.as_deref(), invalid, &saved)?;
+    Ok(Some(paths))
 }
 
 #[tauri::command]
@@ -772,16 +859,15 @@ pub async fn apply_restore(
 ) -> Result<RestoreReport, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Apply, state.support.clone(), move |snapshot| {
-        ensure_codex_desktop_is_closed()?;
+        let plan = crate::core::plan_store::load(selection.plan_id)?;
+        ensure_codex_desktop_is_closed(&plan.target_codex_home)?;
         let claim = state.claim_plan(selection.plan_id)?;
         if let Some((source_os, schema, counts)) = &claim.package_facts {
             snapshot.source_os = Some(*source_os);
             snapshot.package_schema = Some(*schema);
             snapshot.counts = Some(counts.clone());
         }
-        if let Ok(plan) = crate::core::plan_store::load(selection.plan_id) {
-            support::capture_plan(snapshot, &plan);
-        }
+        support::capture_plan(snapshot, &plan);
         let result = apply_restore_by_id_observed(
             selection.plan_id,
             RestoreOptions {
@@ -955,9 +1041,9 @@ pub async fn rollback_transaction(
 ) -> Result<RollbackReport, RehomeError> {
     let state = state.inner().clone();
     run_blocking(ErrorCode::RollbackFailed, move || {
-        ensure_codex_desktop_is_closed()?;
         let _claim = state.claim_rollback(selection.transaction_id)?;
         let transaction = rollback_transaction_by_id(selection.transaction_id)?;
+        ensure_codex_desktop_is_closed(&transaction.target_codex_home)?;
         validate_rollback_action(transaction.status, selection.action)?;
         core_rollback(selection.transaction_id)
     })
@@ -1007,6 +1093,24 @@ pub async fn open_restored_thread(
     .await
 }
 
+fn referenced_workspace_ids<'a>(
+    projects: &'a [ProjectEntry],
+    roots: &'a [serde_json::Value],
+) -> impl Iterator<Item = Uuid> + 'a {
+    projects.iter().filter_map(move |project| {
+        // Windows 的 canonicalize 可能加上 \\?\ 前缀，SQLite 仍保存普通路径。
+        // 只匹配同一根目录，不能把其下碰巧存在的嵌套项目也加入导出。
+        roots
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|root| {
+                workspace_relative_parts(&project.source_path, root)
+                    .is_some_and(|suffix| suffix.is_empty())
+            })
+            .then_some(project.project_id)
+    })
+}
+
 fn selected_project_references(
     inventory: &CodexInventory,
     selection: &CreatePackageSelection,
@@ -1021,23 +1125,16 @@ fn selected_project_references(
     // A logical project can own several workspaces; map every referenced root.
     if let Some(database) = inventory.state_db_path.as_deref() {
         let current = crate::core::projects::current_threads(database)?;
-        for (id, row) in current
+        for (_, row) in current
             .iter()
             .filter(|(id, _)| conversation_ids.contains(id))
         {
-            let _ = id;
             if let Some(roots) = row
                 .get(crate::core::projects::DESCRIPTOR)
                 .and_then(|project| project.get("workspace_roots"))
                 .and_then(serde_json::Value::as_array)
             {
-                for root in roots.iter().filter_map(serde_json::Value::as_str) {
-                    for project in &inventory.projects {
-                        if Path::new(&project.source_path) == Path::new(root) {
-                            project_ids.insert(project.project_id);
-                        }
-                    }
-                }
+                project_ids.extend(referenced_workspace_ids(&inventory.projects, roots));
             }
         }
     }
@@ -1514,11 +1611,11 @@ mod support_workflow_tests {
     }
 }
 
-fn ensure_codex_desktop_is_closed() -> Result<(), RehomeError> {
-    if codex_desktop_is_running()? {
+fn ensure_codex_desktop_is_closed(home: &Path) -> Result<(), RehomeError> {
+    if codex_desktop_is_running(home)? {
         return Err(RehomeError::new(
             ErrorCode::CodexRunning,
-            "Codex 或相关后台进程仍在运行。请完全退出 Codex Desktop、ChatGPT 和相关扩展进程后，再开始恢复或回滚。",
+            "当前数据目录仍在使用。请完全退出使用该目录的 Codex、ChatGPT 或相关扩展，再重试。",
         ));
     }
     Ok(())
@@ -1533,7 +1630,7 @@ const WINDOWS_CODEX_PROCESS_NAMES: &[&str] = &[
 ];
 
 #[cfg(windows)]
-fn codex_desktop_is_running() -> Result<bool, RehomeError> {
+fn codex_desktop_is_running(_home: &Path) -> Result<bool, RehomeError> {
     for process_name in WINDOWS_CODEX_PROCESS_NAMES {
         if tasklist_reports_process(process_name)? {
             return Ok(true);
@@ -1576,34 +1673,295 @@ fn tasklist_csv_has_process(output: &str, process_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn codex_desktop_is_running() -> Result<bool, RehomeError> {
-    let output = Command::new("/usr/bin/pgrep")
-        .args(["-f", "/(Codex|ChatGPT)\\.app/|(^|/)codex([[:space:]]|$)"])
-        .output()
-        .map_err(|error| {
-            RehomeError::new(
-                ErrorCode::CodexRunning,
-                format!("could not check whether Codex is running: {error}"),
-            )
-        })?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(RehomeError::new(
-            ErrorCode::CodexRunning,
-            "could not check whether Codex is running",
-        )),
+fn process_check_error(error: impl std::fmt::Display) -> RehomeError {
+    RehomeError::new(
+        ErrorCode::CodexRunning,
+        format!("无法确认 Codex 数据目录是否空闲。{error}"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids(status: Option<i32>, stdout: &[u8]) -> Result<Option<String>, RehomeError> {
+    if status == Some(1) && stdout.is_empty() {
+        return Ok(None);
     }
+    let pids = std::str::from_utf8(stdout)
+        .map_err(process_check_error)?
+        .lines()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(process_check_error)?;
+    if status != Some(0) || pids.is_empty() {
+        return Err(process_check_error("pgrep failed"));
+    }
+    Ok(Some(
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn uses_codex_home(home: &Path, files: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    files.split(|byte| *byte == 0).any(|field| {
+        field
+            .strip_prefix(b"n")
+            .is_some_and(|name| Path::new(std::ffi::OsStr::from_bytes(name)).starts_with(home))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn matching_process_ids(pattern: &str) -> Result<Option<String>, RehomeError> {
+    // macOS 的 pgrep 默认忽略祖先进程。由 Codex 启动 ReHome 时也必须检查启动者。
+    let processes = Command::new("/usr/bin/pgrep")
+        .args(["-a", "-x", pattern])
+        .output()
+        .map_err(process_check_error)?;
+    process_ids(processes.status.code(), &processes.stdout)
+}
+
+// ChatGPT 可以单独运行，不同实例还可能使用独立的 CODEX_HOME。检查实际打开的文件。
+#[cfg(target_os = "macos")]
+fn codex_desktop_is_running(home: &Path) -> Result<bool, RehomeError> {
+    let Some(pids) = matching_process_ids("(Codex|ChatGPT|codex)([[:space:]-].*)?")? else {
+        return Ok(false);
+    };
+    let home = fs::canonicalize(home).map_err(process_check_error)?;
+    let files = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-F0n", "-p", &pids])
+        .output()
+        .map_err(process_check_error)?;
+    if !files.status.success() || files.stdout.is_empty() {
+        return Err(process_check_error("lsof failed"));
+    }
+    Ok(uses_codex_home(&home, &files.stdout))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn codex_desktop_is_running() -> Result<bool, RehomeError> {
+fn codex_desktop_is_running(_home: &Path) -> Result<bool, RehomeError> {
     Ok(false)
 }
 
 #[cfg(test)]
 mod grant_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_lookup_includes_the_launching_process() {
+        let ids = matching_process_ids(".*").unwrap().unwrap();
+        let launcher = std::process::id().to_string();
+        assert!(ids.split(',').any(|pid| pid == launcher));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_only_blocks_handles_in_the_selected_profile() {
+        assert_eq!(process_ids(Some(1), b"").unwrap(), None);
+        assert_eq!(
+            process_ids(Some(0), b"42\n49\n").unwrap().as_deref(),
+            Some("42,49")
+        );
+        assert!(process_ids(Some(2), b"").is_err());
+        assert!(process_ids(None, b"42\n").is_err());
+        assert!(process_ids(Some(0), b"invalid").is_err());
+        let home = Path::new("/test/me/.codex");
+        assert!(!uses_codex_home(
+            home,
+            b"p42\0\nn/test/me/.codex-other/state_5.sqlite\0"
+        ));
+        assert!(uses_codex_home(
+            home,
+            b"p42\0\nf4\0n/test/me/.codex/state_5.sqlite-wal\0\n"
+        ));
+    }
+
+    fn test_project(name: &str, source_path: &str) -> ProjectEntry {
+        ProjectEntry {
+            project_id: Uuid::new_v4(),
+            name: name.into(),
+            source_path: source_path.into(),
+            source_available: true,
+            archive_path: String::new(),
+            file_count: 0,
+            content_bytes: 0,
+            git_remote: None,
+            git_branch: None,
+            git_head: None,
+        }
+    }
+
+    #[test]
+    fn windows_secondary_workspaces_match_canonical_paths_without_selecting_children() {
+        let projects = [
+            test_project("first", r"\\?\C:\Code\One"),
+            test_project("second", r"\\?\D:\Other\Two"),
+            test_project("child", r"D:\Other\Two\Nested"),
+            test_project("sibling", r"D:\Other\TwoMore"),
+        ];
+        let roots = [
+            serde_json::json!(r"C:\Code\One"),
+            serde_json::json!("d:/other/two"),
+        ];
+        assert_eq!(
+            referenced_workspace_ids(&projects, &roots).collect::<Vec<_>>(),
+            [projects[0].project_id, projects[1].project_id]
+        );
+    }
+
+    #[test]
+    fn legacy_mappings_are_reused_only_for_the_same_package() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let projects = [test_project("code", "/source/code")];
+        fs::create_dir(root.join("code")).unwrap();
+        let select = |package, preview| {
+            select_project_folders(
+                &root.join(MAPPING_FILE),
+                &projects,
+                mapping_namespace(Uuid::nil(), package),
+                &root.join("codex"),
+                &root.join("backups"),
+                preview,
+                |_, _| {
+                    assert!(!preview);
+                    Ok(Some(root.join("code")))
+                },
+            )
+            .unwrap()
+        };
+        let package = Uuid::new_v4();
+        let chosen = select(package, false).unwrap();
+        assert_eq!(select(package, true), Some(chosen));
+        assert!(select(Uuid::new_v4(), true).is_none());
+        let device = Uuid::new_v4();
+        assert_eq!(
+            mapping_namespace(device, package),
+            mapping_namespace(device, Uuid::new_v4())
+        );
+    }
+
+    #[test]
+    fn invalid_mapping_is_backed_up_only_after_a_complete_manual_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let file = root.join(MAPPING_FILE);
+        let broken = b"{broken";
+        fs::write(&file, broken).unwrap();
+        let device = Uuid::new_v4();
+        let projects = [
+            test_project("code", "/source/code"),
+            test_project("docs", "/source/docs"),
+        ];
+        for project in &projects {
+            fs::create_dir(root.join(&project.name)).unwrap();
+        }
+        let select = |preview: bool, cancel: bool| {
+            select_project_folders(
+                &file,
+                &projects,
+                device,
+                &root.join("codex"),
+                &root.join("backups"),
+                preview,
+                |project, _| {
+                    assert!(!preview);
+                    Ok((!cancel || project.name != "docs").then(|| root.join(&project.name)))
+                },
+            )
+            .unwrap()
+        };
+        assert!(select(true, false).is_none());
+        assert!(select(false, true).is_none());
+        assert_eq!(fs::read(&file).unwrap(), broken);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        let chosen = select(false, false).unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(select(true, false), Some(chosen));
+        let backups = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("session-project-mappings.invalid-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), broken);
+    }
+
+    #[test]
+    fn manual_selection_does_not_overwrite_a_concurrently_repaired_mapping() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let file = root.join(MAPPING_FILE);
+        fs::write(&file, b"{broken").unwrap();
+        fs::create_dir(root.join("code")).unwrap();
+        let result = select_project_folders(
+            &file,
+            &[test_project("code", "/source/code")],
+            Uuid::new_v4(),
+            &root.join("codex"),
+            &root.join("backups"),
+            false,
+            |_, _| {
+                fs::write(&file, b"{}").unwrap();
+                Ok(Some(root.join("code")))
+            },
+        );
+        assert!(result.unwrap_err().message.contains("目录映射已变化"));
+        assert_eq!(fs::read(&file).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn project_picker_remembers_only_valid_choices_from_the_same_source() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let file = root.join(MAPPING_FILE);
+        let home = root.join("codex");
+        let backup = root.join("backups");
+        let source = Uuid::new_v4();
+        let projects = ["one", "two"].map(|name| {
+            fs::create_dir(root.join(name)).unwrap();
+            test_project(name, &format!("/old/{name}"))
+        });
+        let select = |projects: &[ProjectEntry], expected: &str| {
+            select_project_folders(
+                &file,
+                projects,
+                source,
+                &home,
+                &backup,
+                false,
+                |project, _| {
+                    assert_eq!(project.name, expected);
+                    Ok(Some(root.join(expected)))
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let preview = |device| {
+            select_project_folders(&file, &projects, device, &home, &backup, true, |_, _| {
+                panic!("preview must not open a picker")
+            })
+            .unwrap()
+        };
+        assert!(preview(source).is_none());
+        assert_eq!(select(&projects[..1], "one").len(), 1);
+        assert_eq!(preview(source).unwrap().len(), 1);
+        assert!(preview(Uuid::new_v4()).is_none());
+        assert_eq!(select(&projects, "two").len(), 2);
+        fs::rename(root.join("one"), root.join("moved")).unwrap();
+        let remaining = preview(source).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[&projects[1].project_id], root.join("two"));
+    }
 
     #[test]
     fn pruning_expired_capabilities_keeps_in_flight_restore_plans() {

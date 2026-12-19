@@ -171,7 +171,7 @@ pub(crate) fn stage(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(invalid)?;
-    validate_schema(&db)?;
+    let has_client_turn_id = validate_schema(&db)?;
 
     let destination = staging.join(HISTORY_SOURCE);
     let parent = destination
@@ -186,7 +186,11 @@ pub(crate) fn stage(
     };
     for chat in selected {
         validate_projection(&db, &chat)?;
-        for (table, columns) in TABLES {
+        for &(table, required) in TABLES {
+            let mut columns = required.to_vec();
+            if table == "thread_turns" && has_client_turn_id {
+                columns.push("client_turn_id");
+            }
             let query = format!(
                 "SELECT {} FROM {table} WHERE thread_id=?1 ORDER BY rowid",
                 columns.join(",")
@@ -229,26 +233,41 @@ fn safe_staged_rollout(staging: &Path, archive: &str) -> Result<PathBuf, RehomeE
     Ok(staging.join(path))
 }
 
-pub(super) fn validate_schema(db: &Connection) -> Result<(), RehomeError> {
-    for (table, expected) in TABLES {
+/// 只迁移已知列。0.178 的 items_revision 依赖本机文件位置，重写路径后交给 Codex 本地重建。
+pub(super) fn validate_schema(db: &Connection) -> Result<bool, RehomeError> {
+    let mut has_client_turn_id = false;
+    for &(table, expected) in TABLES {
         let mut statement = db
             .prepare(&format!("PRAGMA table_info({table})"))
             .map_err(invalid)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
+        let mut columns = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, bool>(3)?))
+            })
             .map_err(invalid)?
-            .collect::<Result<HashSet<_>, _>>()
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()
             .map_err(invalid)?;
-        if !columns.contains("thread_id") {
+        if !columns.contains_key("thread_id") {
             return Err(invalid(format!("unsupported {table} schema: thread_id is required; rollout_id-only history migration is not supported")));
         }
+        let optional: &[&str] = match table {
+            "thread_turns" => &["client_turn_id"],
+            "thread_history_projection_state" => &["items_revision", "items_revision_byte_offset"],
+            _ => &[],
+        };
+        for &column in optional {
+            if columns.get(column) == Some(&false) {
+                columns.remove(column);
+                has_client_turn_id |= column == "client_turn_id";
+            }
+        }
         if columns.len() != expected.len()
-            || expected.iter().any(|column| !columns.contains(*column))
+            || expected.iter().any(|column| !columns.contains_key(*column))
         {
             return Err(invalid(format!("unsupported {table} schema: source history columns differ from the supported thread_id layout; update ReHome before exporting")));
         }
     }
-    Ok(())
+    Ok(has_client_turn_id)
 }
 
 fn validate_projection(db: &Connection, chat: &SelectedHistory) -> Result<(), RehomeError> {
@@ -423,6 +442,23 @@ mod tests {
             .iter()
             .all(|row| row["thread_id"] == chats[0].task_id.to_string()));
         assert!(!String::from_utf8(bytes).unwrap().contains("private-turn"));
+    }
+
+    #[test]
+    fn accepts_known_nullable_columns_and_leaves_native_cache_local() {
+        let (_root, home, staging, chats) = fixture();
+        let db = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        db.execute_batch("ALTER TABLE thread_turns ADD COLUMN client_turn_id TEXT;
+            ALTER TABLE thread_history_projection_state ADD COLUMN items_revision TEXT;
+            ALTER TABLE thread_history_projection_state ADD COLUMN items_revision_byte_offset INTEGER;
+            UPDATE thread_turns SET client_turn_id='client-turn';
+            UPDATE thread_history_projection_state SET items_revision='source-cache';").unwrap();
+        drop(db);
+        stage(&home, &staging, &chats).unwrap().unwrap();
+        let output = fs::read_to_string(staging.join(HISTORY_SOURCE)).unwrap();
+        assert!(output.contains("client-turn"));
+        assert!(!output.contains("items_revision"));
+        assert!(!output.contains("source-cache"));
     }
 
     #[test]

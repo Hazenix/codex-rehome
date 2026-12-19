@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
+import type { RegistrationStatus } from "./lib/types";
 
 const api = vi.hoisted(() => ({
   applyRestore: vi.fn(),
@@ -86,6 +87,20 @@ async function toggleLanguage(user: ReturnType<typeof userEvent.setup>) {
   );
   await user.click(screen.getByRole("menuitem", { name: /English|中文/ }));
 }
+
+it("keeps the migration build offline and starts with only conversations selected", async () => {
+  vi.stubEnv("VITE_REHOME_SESSION_BUILD", "1");
+  try {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "前往导出" }));
+    expect(screen.getByRole("checkbox", { name: /只迁移会话/ })).toBeChecked();
+    expect(screen.getByText(/会话迁移版/, { selector: ".version-shortcut" })).toBeVisible();
+    expect(updater.checkForUpdates).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 it("uses the shared house logo without changing the home button accessibility", async () => {
   render(<App />);
@@ -1262,7 +1277,7 @@ describe("ReHome Desktop workflows", () => {
   });
 });
 
-function restoreReportWithRegistration(status: "manual_open_required") {
+function restoreReportWithRegistration(status: RegistrationStatus) {
   return {
     transaction_id: committedTransaction.transaction_id,
     package_id: preview.manifest.package_id,

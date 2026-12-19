@@ -273,7 +273,9 @@ export default function ReceivePage({
     }
   }
 
-  const canPlan = Boolean(preview && locations && phase === "idle");
+  const mappingsComplete = preview?.manifest.mode !== "sessions_only" ||
+    preview.manifest.projects.every((project) => locations?.project_destinations?.[project.project_id]);
+  const canPlan = Boolean(preview && locations && mappingsComplete && phase === "idle");
   const projectLocationRequired = Boolean(
     preview && preview.manifest.counts.projects > 0,
   );
@@ -364,7 +366,9 @@ export default function ReceivePage({
           {t(
             {
               package: "选择旧电脑导出的 .rehome 文件。",
-              location: "项目放到你选的文件夹，Codex 数据恢复到本机。",
+              location: preview?.manifest.mode === "sessions_only"
+                ? "关联本机已有的项目目录，导入时不会复制项目文件。"
+                : "项目放到你选的文件夹，Codex 数据恢复到本机。",
               review: "确认位置与变更，保存当前工作后开始。",
               result: "重启 Codex，检查原项目和旧对话。",
             }[step],
@@ -637,7 +641,7 @@ export default function ReceivePage({
                   <li key={chat.task_id}>
                     <strong>{chat.title}</strong>
                     {" — "}
-                    {t(chat.required_source_id ? "依赖的原对话已暂缓" : "本机同一会话内容不同")}
+                    {t(chat.required_source_id ? "依赖的原对话已暂缓" : "本机会话内容、项目归属或附件记录不同")}
                     {" "}
                     <code>{chat.task_id}</code>
                   </li>
@@ -715,7 +719,9 @@ export default function ReceivePage({
           <div className="section-title-row">
             <h2 id="restore-result-title">{t("导入完成")}</h2>
             <span className="status">
-              {t("{count} 个文件", { count: report.restored_files })}
+              {preview?.manifest.mode === "sessions_only" && plan
+                ? t("已核对 {count} 个对话", { count: plan.sessions.length })
+                : t("{count} 个文件", { count: report.restored_files })}
             </span>
           </div>
           <div className="result-status-row">
@@ -1048,6 +1054,7 @@ function changeLabel(
     {
       add: "新增",
       update: "更新",
+      move_from: "移出原目录",
       unchanged: "不变",
       preserve: "保留本机",
       conflict: "冲突",

@@ -3,9 +3,11 @@ mod common;
 
 use common::{synthetic_codex_fixture, SyntheticCodexFixture, THREAD_ID};
 use rehome_desktop_lib::core::{
+    bridge::apply_bridge_plan,
     discovery::discover_codex,
     models::{
-        ChangeKind, ContentCounts, CreatePackageRequest, RestoreOptions, SourceOs, TargetInventory,
+        ChangeKind, ContentCounts, CreatePackageRequest, RestoreOptions, SessionAction, SourceOs,
+        TargetInventory,
     },
     package::{create_package_with_project_references, inspect_package},
     planner::{build_restore_plan, build_restore_plan_with_options, RestorePlanningOptions},
@@ -90,6 +92,37 @@ fn selected_attachments_round_trip_with_scoped_paths_and_transaction_rollback(
     }
     let _environment = RestoreEnvironment(previous);
     let (source, source_attachment) = source_with_attachment()?;
+    // 两个同名同内容的文件在包内只有一份，迁入时路径标识也会合并成一个。
+    let second_path = source.codex_home.join("attachments/subfolder/selected.png");
+    fs::create_dir_all(second_path.parent().unwrap())?;
+    fs::copy(&source_attachment, &second_path)?;
+    let db = Connection::open(&source.state_db_path)?;
+    db.execute(
+        "UPDATE thread_attachments SET identity_key=? WHERE attachment_type='image'",
+        [source_attachment.to_str().unwrap()],
+    )?;
+    db.execute(
+        "INSERT INTO thread_attachments VALUES (?,?, 'image',?,?,2)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            THREAD_ID,
+            second_path.to_str().unwrap(),
+            json!({"path":second_path,"mime_type":"image/png"}).to_string(),
+        ],
+    )?;
+    drop(db);
+    let tool_result = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "function_call_output",
+            "content": [
+                {"type": "local_image", "path": source_attachment},
+                {"type": "local_file", "path": source.codex_home.join("attachments/unselected.png")}
+            ],
+            "item": {"type":"user_message","local_images":[source.codex_home.join("attachments/missing.png")]}
+        }
+    });
+    append_record(&source.session_path, tool_result.clone())?;
     let output = source.root.join("attachments.rehome");
     create_package_with_project_references(request(&source, &output), &[])?;
     let preview = inspect_package(&output)?;
@@ -164,6 +197,10 @@ fn selected_attachments_round_trip_with_scoped_paths_and_transaction_rollback(
         .iter()
         .find(|row| row["payload"]["type"] == "user_message")
         .unwrap();
+    assert!(
+        rows.contains(&tool_result),
+        "tool output must not be rewritten"
+    );
     assert_eq!(
         user["payload"]["local_images"][0],
         target_attachment.to_str().unwrap()
@@ -191,6 +228,59 @@ fn selected_attachments_round_trip_with_scoped_paths_and_transaction_rollback(
     assert!(!target_attachment.exists());
     assert!(!restored_session.exists());
     assert_eq!(fs::read(&source_attachment)?, b"synthetic selected image");
+    Ok(())
+}
+
+#[test]
+fn native_user_items_include_managed_images_but_ignore_other_roles() -> Result<(), Box<dyn Error>> {
+    let fixture = synthetic_codex_fixture()?;
+    let pixel = fixture.codex_home.join("attachments/pixel.png");
+    fs::create_dir_all(pixel.parent().unwrap())?;
+    fs::write(&pixel, b"synthetic image")?;
+    let missing = fixture.codex_home.join("attachments/missing.png");
+    for record in [
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"UserMessage","content":[{"type":"local_image","path":pixel}]
+        }}}),
+        json!({"type":"userMessage","content":[{"type":"localImage","path":fixture.generated_image_path}]}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"local_image","path":missing}]
+        }}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"McpToolCall","content":[{"type":"localImage","path":missing}]
+        }}}),
+    ] {
+        append_record(&fixture.session_path, record)?;
+    }
+    let output = fixture.root.join("native-items.rehome");
+    create_package_with_project_references(request(&fixture, &output), &[])?;
+    let preview = inspect_package(&output)?;
+    for name in ["/pixel.png", "/synthetic-image.png"] {
+        assert!(preview
+            .entries
+            .iter()
+            .any(|entry| entry.starts_with("codex/attachments/") && entry.ends_with(name)));
+    }
+    Ok(())
+}
+
+#[test]
+fn hard_linked_managed_attachment_is_not_exported() -> Result<(), Box<dyn Error>> {
+    let fixture = synthetic_codex_fixture()?;
+    let linked = fixture.codex_home.join("attachments/linked.png");
+    fs::create_dir_all(linked.parent().unwrap())?;
+    fs::hard_link(&fixture.env_path, &linked)?;
+    append_record(
+        &fixture.session_path,
+        json!({
+            "type":"event_msg","payload":{"type":"user_message","local_images":[linked]}
+        }),
+    )?;
+    let output = fixture.root.join("hard-link.rehome");
+    let error =
+        create_package_with_project_references(request(&fixture, &output), &[]).unwrap_err();
+    assert!(error.message.contains("hard linked"), "{error}");
+    assert!(!output.exists());
     Ok(())
 }
 
@@ -280,6 +370,71 @@ fn deferred_conversation_cannot_import_its_attachment() -> Result<(), Box<dyn Er
         .operations
         .iter()
         .any(|operation| operation.package_source.starts_with("codex/attachments/")));
+    Ok(())
+}
+
+#[test]
+fn changed_attachment_metadata_defers_even_when_rollout_matches_and_copy_preserves_both(
+) -> Result<(), Box<dyn Error>> {
+    let (source, _) = source_with_attachment()?;
+    let output = source.root.join("attachment-conflict.rehome");
+    create_package_with_project_references(request(&source, &output), &[])?;
+    let preview = inspect_package(&output)?;
+    let target = synthetic_codex_fixture()?;
+    fs::remove_file(&target.session_path)?;
+    let db = Connection::open(&target.state_db_path)?;
+    db.execute("DELETE FROM threads", [])?;
+    attachment_schema(&db)?;
+    drop(db);
+    let plan = |defer| {
+        let current = discover_codex(Some(target.codex_home.clone()))?;
+        build_restore_plan_with_options(
+            &preview,
+            &TargetInventory {
+                codex_home: current.codex_home,
+                target_os: current.source_os,
+                target_arch: current.source_arch,
+                counts: current.counts,
+                projects: vec![],
+                conversations: current.conversations,
+            },
+            &target.root.join("restored-projects"),
+            None,
+            &RestorePlanningOptions {
+                defer_conflicting_conversations: defer,
+                ..Default::default()
+            },
+        )
+    };
+    let first = plan(true)?;
+    apply_bridge_plan(&first)?;
+    let original = fs::read(&first.sessions[0].target)?;
+    assert_eq!(plan(true)?.sessions[0].action, SessionAction::Skip);
+    let local_payload = json!({"path":"local.png","mime_type":"image/png"}).to_string();
+    Connection::open(&target.state_db_path)?.execute(
+        "UPDATE thread_attachments SET payload=? WHERE thread_id=?",
+        [local_payload.as_str(), THREAD_ID],
+    )?;
+    let deferred = plan(true)?;
+    assert!(deferred.sessions.is_empty());
+    assert_eq!(deferred.deferred_conversations.len(), 1);
+    let copies = plan(false)?;
+    assert_eq!(copies.sessions[0].action, SessionAction::ImportAsBranch);
+    let copy_id = copies.sessions[0].target_task_id.to_string();
+    apply_bridge_plan(&copies)?;
+    assert_eq!(fs::read(&first.sessions[0].target)?, original);
+    let db = Connection::open(&target.state_db_path)?;
+    let payload = |thread: &str| {
+        db.query_row(
+            "SELECT payload FROM thread_attachments
+             WHERE thread_id=? AND identity_key='selected-image'",
+            [thread],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert_eq!(payload(THREAD_ID)?, local_payload);
+    let copy: Value = serde_json::from_str(&payload(&copy_id)?)?;
+    assert!(copy["path"].as_str().unwrap().ends_with("selected.png"));
     Ok(())
 }
 

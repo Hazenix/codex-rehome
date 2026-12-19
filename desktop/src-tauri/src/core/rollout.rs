@@ -34,6 +34,15 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(".jsonl.zst"))
 }
 
+/// Codex 索引使用逻辑 .jsonl 路径，文件校验和并发保护使用实际的 .jsonl.zst。
+pub(crate) fn logical_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if is_compressed(path) {
+        std::borrow::Cow::Owned(path.with_extension(""))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 pub(crate) fn open(path: &Path) -> io::Result<Box<dyn Read>> {
     let file = File::open(path)?;
     if !is_compressed(path) {

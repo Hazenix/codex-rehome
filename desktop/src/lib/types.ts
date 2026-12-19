@@ -7,7 +7,7 @@ export type RecoveryStatus =
   | "rolling_back"
   | "rolled_back"
   | "rollback_failed";
-export type ChangeKind = "add" | "update" | "unchanged" | "preserve" | "conflict";
+export type ChangeKind = "add" | "update" | "move_from" | "unchanged" | "preserve" | "conflict";
 export type FileConflictResolution = "keep_existing" | "use_package";
 export type RegistrationStatus =
   | "registered"
@@ -191,7 +191,7 @@ export interface RestorePlan {
   sessions: {
     target_task_id: string;
     title: string;
-    action: "skip" | "import" | "import_as_branch";
+    action: "skip" | "relocate" | "import" | "import_as_branch";
   }[];
   deferred_conversations?: DeferredConversation[];
   configuration_differences?: ConfigurationDifference[] | null;

@@ -1,6 +1,6 @@
 export const inventory = {
   codex_home: "C:\\Users\\Me\\.codex",
-  source_os: "windows",
+  source_os: "windows" as const,
   source_arch: "x86_64",
   source_device_id: "11111111-1111-1111-1111-111111111111",
   counts: {

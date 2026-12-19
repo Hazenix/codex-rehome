@@ -338,6 +338,27 @@ fn apply_bridge_plan_with_lock_token(
             continue;
         }
         ensure_writable_change(operation)?;
+        if session.action == SessionAction::Relocate {
+            let previous = plan
+                .operations
+                .iter()
+                .find(|entry| {
+                    entry.package_source == session.package_source
+                        && entry.action == ChangeKind::MoveFrom
+                })
+                .ok_or_else(|| restore_failed("missing previous rollout path"))?;
+            relocate_session(
+                &plan.target_codex_home,
+                previous,
+                operation,
+                session,
+                lock_token,
+            )?;
+            on_applied(&previous.target)?;
+            on_applied(&operation.target)?;
+            sessions_written += 1;
+            continue;
+        }
         let (rewritten, final_hash) = verified
             .session_payload(&session.package_source)?
             .rewritten_file(&plan.reference_rewrites, &session.package_source)?;
@@ -588,7 +609,7 @@ pub fn merge_session_index(
         }
         object.insert(
             "rollout_path".into(),
-            Value::String(path_text(&session.target)?.to_owned()),
+            Value::String(path_text(&super::rollout::logical_path(&session.target))?.to_owned()),
         );
         merged_rows.insert(id.clone(), row);
     }
@@ -811,7 +832,7 @@ pub(crate) fn package_thread_rows(
             .and_then(|v| v.remove(crate::core::sidebar::DESCRIPTOR));
         let attachments = value
             .as_object_mut()
-            .and_then(|v| v.remove("_rehome_file_attachments"));
+            .and_then(|v| v.remove(crate::core::attachments::DESCRIPTOR));
         let mut line = serde_json::to_vec(&value).map_err(|error| {
             package_invalid(format!("could not encode bridge metadata row: {error}"))
         })?;
@@ -826,28 +847,10 @@ pub(crate) fn package_thread_rows(
             object.insert(crate::core::sidebar::DESCRIPTOR.into(), section);
         }
         if let Some(attachments) = attachments {
-            object.insert("_rehome_file_attachments".into(), attachments);
+            object.insert(crate::core::attachments::DESCRIPTOR.into(), attachments);
         }
         if let Some(mut descriptor) = descriptor {
-            let roots = descriptor
-                .get("workspace_roots")
-                .and_then(Value::as_array)
-                .ok_or_else(|| package_invalid("invalid logical project roots"))?;
-            let selected_refs = selected.iter().collect::<Vec<_>>();
-            let mut mapped = Vec::new();
-            for root in roots {
-                let root = root
-                    .as_str()
-                    .ok_or_else(|| package_invalid("logical project root must be a string"))?;
-                if let Some(target) = crate::core::planner::map_workspace_root(root, &selected_refs)
-                {
-                    let target = Value::String(target);
-                    if !mapped.contains(&target) {
-                        mapped.push(target)
-                    }
-                }
-            }
-            descriptor["workspace_roots"] = Value::Array(mapped);
+            map_project_roots(&mut descriptor, &selected)?;
             object.insert(crate::core::projects::DESCRIPTOR.into(), descriptor);
         }
         object.remove("thread_id");
@@ -862,7 +865,7 @@ pub(crate) fn package_thread_rows(
         }
         object.insert(
             "rollout_path".into(),
-            Value::String(path_text(&session.target)?.to_owned()),
+            Value::String(path_text(&super::rollout::logical_path(&session.target))?.to_owned()),
         );
         if let Some(Some(mode)) = history_modes.get(&session.source_task_id) {
             object.insert("history_mode".into(), Value::String((*mode).to_owned()));
@@ -871,6 +874,35 @@ pub(crate) fn package_thread_rows(
     }
     crate::core::sidebar::validate_rows(&result)?;
     Ok(result)
+}
+
+/// Use exactly the same mapped roots for conflict detection and native project binding.
+pub(crate) fn map_project_roots(
+    descriptor: &mut Value,
+    selected: &[ReferenceRewrite],
+) -> Result<(), RehomeError> {
+    let roots = descriptor
+        .get("workspace_roots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| package_invalid("invalid logical project roots"))?;
+    let selected_refs = selected
+        .iter()
+        .filter(|rewrite| rewrite.package_source == "codex/metadata/threads.json")
+        .collect::<Vec<_>>();
+    let mut mapped = Vec::new();
+    for root in roots {
+        let root = root
+            .as_str()
+            .ok_or_else(|| package_invalid("logical project root must be a string"))?;
+        if let Some(target) = crate::core::planner::map_workspace_root(root, &selected_refs) {
+            let target = Value::String(target);
+            if !mapped.contains(&target) {
+                mapped.push(target);
+            }
+        }
+    }
+    descriptor["workspace_roots"] = Value::Array(mapped);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1025,10 +1057,58 @@ fn json_sql_value(value: &Value) -> Result<SqlValue, RehomeError> {
     }
 }
 
+fn relocate_session(
+    root: &Path,
+    previous: &PlannedOperation,
+    destination: &PlannedOperation,
+    session: &PlannedSession,
+    lock_token: Option<&str>,
+) -> Result<(), RehomeError> {
+    if previous.expected_previous_hash.as_ref() != Some(&session.expected_final_content_hash)
+        || destination.expected_previous_hash.is_some()
+        || session.source_task_id != session.target_task_id
+        || super::rollout::is_compressed(&previous.target)
+            != super::rollout::is_compressed(&destination.target)
+    {
+        return Err(restore_failed("invalid session relocation"));
+    }
+    let source = TargetReplacementGuard::acquire(root, previous, lock_token)?;
+    let target = TargetReplacementGuard::acquire(root, destination, lock_token)?;
+    // 预览之后 Codex 也可能生成了另一种格式的同名记录，不能让同一 ID 同时存在两份。
+    let alternate = if super::rollout::is_compressed(&destination.target) {
+        destination.target.with_extension("")
+    } else {
+        destination.target.with_extension("jsonl.zst")
+    };
+    let alternate_name = alternate
+        .file_name()
+        .ok_or_else(|| restore_failed("missing alternate rollout name"))?;
+    if target
+        .parent
+        .child_exists(alternate_name)
+        .map_err(|error| restore_failed(error.to_string()))?
+    {
+        return Err(restore_failed("alternate rollout appeared after planning"));
+    }
+    validate_operation_state(previous)?;
+    let name = previous
+        .target
+        .file_name()
+        .ok_or_else(|| restore_failed("missing previous rollout name"))?;
+    let new_name = destination
+        .target
+        .file_name()
+        .ok_or_else(|| restore_failed("missing destination rollout name"))?;
+    source
+        .parent
+        .move_child_if_absent(name, &target.parent, new_name)
+        .map_err(|error| restore_failed(format!("could not relocate archived session: {error}")))
+}
+
 fn operation_for<'a>(plan: &'a RestorePlan, source: &str) -> Option<&'a PlannedOperation> {
-    plan.operations
-        .iter()
-        .find(|operation| operation.package_source == source)
+    plan.operations.iter().find(|operation| {
+        operation.package_source == source && operation.action != ChangeKind::MoveFrom
+    })
 }
 
 fn required_operation<'a>(

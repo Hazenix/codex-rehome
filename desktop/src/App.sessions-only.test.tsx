@@ -63,3 +63,35 @@ it("previews selected existing project folders rather than the unused project-co
   expect(screen.queryByText(basePlan.projects_root)).not.toBeInTheDocument();
   expect(screen.queryByText("unused-project-copy-root")).not.toBeInTheDocument();
 });
+
+it("requires a folder for new projects while showing saved mappings", async () => {
+  const user = userEvent.setup();
+  const saved = inventory.projects[0];
+  const added = { ...saved, project_id: "added", name: "New project" };
+  api.inspectPackage.mockResolvedValue({
+    ...preview,
+    manifest: {
+      ...preview.manifest,
+      mode: "sessions_only",
+      counts: { ...preview.manifest.counts, projects: 2 },
+      projects: [saved, added],
+    },
+  });
+  const paths = { [saved.project_id]: "/example/remembered" };
+  api.selectRestoreDestinations
+    .mockResolvedValueOnce({ selection_id: "partial", project_destinations: paths })
+    .mockResolvedValueOnce({
+      selection_id: "complete",
+      project_destinations: { ...paths, added: "/example/added" },
+    });
+  render(<I18nProvider><ReceivePage headingRef={headingRef} inventory={inventory}
+    rollbackResult={null} onOperationStart={noop} onOperationEnd={noop}
+    onHome={noop} onHistory={noop} /></I18nProvider>);
+  await user.click(screen.getByRole("button", { name: "选择迁移包" }));
+  await user.click(screen.getByRole("button", { name: "继续" }));
+  expect(screen.getByText("/example/remembered")).toBeVisible();
+  expect(screen.getByRole("button", { name: "预览导入内容" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "选择已有项目目录" }));
+  expect(screen.getByText("/example/added")).toBeVisible();
+  expect(screen.getByRole("button", { name: "预览导入内容" })).toBeEnabled();
+});

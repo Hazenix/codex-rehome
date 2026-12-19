@@ -160,6 +160,7 @@ it("can plan copies after importing the unaffected conversations", async () => {
   await confirm();
   await user.click(screen.getByRole("button", { name: "导入到 Codex" }));
   expect(api.applyRestore).toHaveBeenLastCalledWith("copy-plan", expect.anything());
+  expect(await screen.findByText("已核对 1 个对话")).toBeVisible();
 });
 
 describe("V2 utility safeguards", () => {

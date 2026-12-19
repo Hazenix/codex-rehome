@@ -176,6 +176,7 @@ pub struct PackagePreview {
 pub enum ChangeKind {
     Add,
     Update,
+    MoveFrom,
     Unchanged,
     Preserve,
     Conflict,
@@ -192,6 +193,7 @@ pub enum FileConflictResolution {
 #[serde(rename_all = "snake_case")]
 pub enum SessionAction {
     Skip,
+    Relocate,
     Import,
     ImportAsBranch,
 }

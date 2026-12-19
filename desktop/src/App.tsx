@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { version } from "../package.json";
 import {
   Clock3,
   HelpCircle,
@@ -34,6 +35,8 @@ export default function App() {
   );
 }
 function AppContent() {
+  // 上游的更新包可能覆盖分支功能。离线交付版保留版本号，不向上游查询更新。
+  const sessionBuild = import.meta.env.VITE_REHOME_SESSION_BUILD === "1";
   const { locale, setLocale, t } = useI18n();
   const [view, setView] = useState<View>("home");
   const [returnView, setReturnView] = useState<View>("home");
@@ -233,6 +236,7 @@ function AppContent() {
             <SendPage
               headingRef={sendRef}
               inventory={inventory}
+              defaultSessionsOnly={sessionBuild}
               {...workflowProps}
               onHome={() => navigate("home")}
             />
@@ -310,11 +314,15 @@ function AppContent() {
             </section>
             <section className="workflow-section">
               <h2>{t("版本与更新")}</h2>
-              <UpdateControl
-                migrationBusy={activeOperations > 0}
-                onInstallingChange={setUpdateInstalling}
-                footerContainer={updateFooter}
-              />
+              {sessionBuild ? (
+                <p className="privacy-note">{t("会话迁移版使用手动更新，不会检查上游版本。")}</p>
+              ) : (
+                <UpdateControl
+                  migrationBusy={activeOperations > 0}
+                  onInstallingChange={setUpdateInstalling}
+                  footerContainer={updateFooter}
+                />
+              )}
             </section>
             <section className="workflow-section">
               <div className="form-row">
@@ -338,7 +346,9 @@ function AppContent() {
         className="app-footer"
         aria-label={t("版本与更新")}
         ref={setUpdateFooter}
-      />
+      >
+        {sessionBuild && <span className="version-shortcut">v{version} · {t("会话迁移版")}</span>}
+      </footer>
     </div>
   );
 }
