@@ -47,6 +47,7 @@ pub fn apply_restore(
         options,
         register_project_with_detected_cli,
         |_, _| {},
+        || Ok(()),
         &mut ImportReporter::default(),
     )
 }
@@ -61,6 +62,7 @@ pub fn apply_restore_by_id(
         options,
         register_project_with_detected_cli,
         |_, _| {},
+        || Ok(()),
         &mut ImportReporter::default(),
     )
 }
@@ -70,13 +72,22 @@ pub fn apply_restore_by_id_observed(
     options: RestoreOptions,
     observer: impl FnMut(Uuid, RecoveryStatus),
 ) -> Result<RestoreReport, RehomeError> {
-    apply_restore_by_id_with_progress(plan_id, options, observer, &mut ImportReporter::default())
+    apply_restore_by_id_with_progress(
+        plan_id,
+        options,
+        observer,
+        || Ok(()),
+        &mut ImportReporter::default(),
+    )
 }
 
-pub(crate) fn apply_restore_by_id_with_progress(
+/// Revalidate the target after the potentially long package scan and before
+/// starting a transaction. A failed check leaves the server-held plan unused.
+pub fn apply_restore_by_id_with_progress(
     plan_id: Uuid,
     options: RestoreOptions,
     observer: impl FnMut(Uuid, RecoveryStatus),
+    before_backup: impl FnOnce() -> Result<(), RehomeError>,
     progress: &mut ImportReporter<'_>,
 ) -> Result<RestoreReport, RehomeError> {
     let plan = crate::core::plan_store::load(plan_id)?;
@@ -85,6 +96,7 @@ pub(crate) fn apply_restore_by_id_with_progress(
         options,
         register_project_with_detected_cli,
         observer,
+        before_backup,
         progress,
     )
 }
@@ -100,6 +112,7 @@ pub fn apply_restore_with_registrar(
         options,
         registrar,
         |_, _| {},
+        || Ok(()),
         &mut ImportReporter::default(),
     )
 }
@@ -109,6 +122,7 @@ fn apply_server_plan(
     options: RestoreOptions,
     mut registrar: impl FnMut(SourceOs, &Path) -> RegistrationStatus,
     mut observer: impl FnMut(Uuid, RecoveryStatus),
+    before_backup: impl FnOnce() -> Result<(), RehomeError>,
     progress: &mut ImportReporter<'_>,
 ) -> Result<RestoreReport, RehomeError> {
     if !options.codex_closed_confirmed {
@@ -128,6 +142,8 @@ fn apply_server_plan(
         ));
     }
     validate_preserved_targets(&plan)?;
+    progress.begin(ImportStage::CheckingTarget, 0);
+    before_backup()?;
     let mut transaction = prepare_transaction(&plan, &options.backup_root, progress)?;
     observer(transaction.journal.transaction_id, RecoveryStatus::Prepared);
 

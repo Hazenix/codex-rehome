@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   inspectPackage: vi.fn(),
   listTransactions: vi.fn(),
   openPath: vi.fn(),
+  prepareSupport: vi.fn(),
   openRestoredThread: vi.fn(),
   rollbackTransaction: vi.fn(),
   selectRestoreDestinations: vi.fn(),
@@ -1003,6 +1004,33 @@ describe("ReHome Desktop workflows", () => {
     expect(
       screen.getByRole("checkbox", { name: "确认已保存当前 Codex 工作" }),
     ).not.toBeChecked();
+  });
+
+  it("retries a busy profile with the same preview after the app closes", async () => {
+    const user = userEvent.setup();
+    api.applyRestore.mockRejectedValueOnce({
+      code: "codex_running",
+      message: "ChatGPT (PID 42)",
+      support_id: "busy-import",
+    });
+    render(<App />);
+    await screen.findByText(inventory.codex_home);
+    await openReceive(user);
+    const confirm = () => screen.getByRole("checkbox", { name: "确认已保存当前 Codex 工作" });
+    await user.click(confirm());
+    await user.click(screen.getByRole("button", { name: "导入到 Codex" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("ChatGPT (PID 42)");
+    expect(confirm()).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "查看求助方案" })).toBeVisible();
+    expect(api.prepareSupport).not.toHaveBeenCalled();
+    const retry = screen.getByRole("button", { name: "重新检查并导入" });
+    expect(retry).toBeDisabled();
+    await user.click(confirm());
+    await user.click(retry);
+    expect(await screen.findByText("导入完成")).toBeVisible();
+    expect(api.inspectPackage).toHaveBeenCalledTimes(1);
+    expect(api.buildRestorePlan).toHaveBeenCalledTimes(1);
+    expect(api.applyRestore.mock.calls.map(([id]) => id)).toEqual([basePlan.plan_id, basePlan.plan_id]);
   });
 
   it("requires a fresh preview and confirmation after a failed restore", async () => {

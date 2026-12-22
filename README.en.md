@@ -22,11 +22,13 @@ Choose **Conversations only** on export and select the chats to carry. The resul
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Use the desktop build from this branch. The **Conversation migration edition R7** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+Use the desktop build from this branch. The **Conversation migration edition R8** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
 
-In R7 you can choose project folders as soon as package inspection finishes. Looking up saved mappings runs in the background and never overrides manual choices. Folder selection reuses the inspected manifest. Planning and import still verify the full archive.
+In R8 you can choose project folders as soon as package inspection finishes. Looking up saved mappings runs in the background and never overrides manual choices. Folder selection reuses the inspected manifest. Planning and import still verify the full archive.
 
 When Codex compresses or decompresses a conversation after discovery, ReHome checks the new sibling file and its conversation ID before retrying. If the original disappears without a verifiable replacement, export stops and shows the affected ID. Keep your source data, fully quit Codex and ChatGPT, and retry the export.
+
+On macOS, a conversation-only import can proceed when ChatGPT for Chrome only holds its working directory and executable in the plugin cache. If the profile is busy, ReHome shows the process name and PID. Quit the listed apps and choose **Check again and import** while the preview is valid. Other failures may still require a new preview.
 
 ### Track import progress
 

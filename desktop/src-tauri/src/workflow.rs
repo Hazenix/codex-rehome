@@ -197,6 +197,7 @@ struct PackageGrant {
 }
 
 struct RestorePlanGrant {
+    mode: PackageMode,
     backup_root: PathBuf,
     state: GrantState,
     package_facts: Option<(SourceOs, u32, ContentCounts)>,
@@ -212,6 +213,7 @@ pub(crate) struct PlanClaim {
     workflow: WorkflowState,
     plan_id: Uuid,
     pub(crate) backup_root: PathBuf,
+    mode: PackageMode,
     finished: bool,
     package_facts: Option<(SourceOs, u32, ContentCounts)>,
 }
@@ -399,6 +401,7 @@ impl WorkflowState {
         grants.plans.insert(
             plan_id,
             timed(RestorePlanGrant {
+                mode: PackageMode::Full,
                 backup_root,
                 state: GrantState::Available,
                 package_facts: None,
@@ -427,6 +430,7 @@ impl WorkflowState {
             workflow: self.clone(),
             plan_id,
             backup_root: grant.value.backup_root.clone(),
+            mode: grant.value.mode,
             finished: false,
             package_facts: grant.value.package_facts.clone(),
         })
@@ -809,6 +813,7 @@ pub async fn build_restore_plan(
                 )?;
                 state.grant_plan(plan.plan_id, backup_root)?;
                 if let Some(grant) = state.grants().plans.get_mut(&plan.plan_id) {
+                    grant.value.mode = package.manifest.mode;
                     grant.value.package_facts = Some((
                         package.manifest.source_os,
                         package.manifest.schema_version,
@@ -979,8 +984,15 @@ pub async fn apply_restore(
         progress.step(ImportStep::Preparing);
         progress.begin(ImportStage::CheckingTarget, 0);
         let plan = crate::core::plan_store::load(selection.plan_id)?;
-        ensure_codex_desktop_is_closed(&plan.target_codex_home)?;
+        // The server owns both the package mode and the targets. Never infer them
+        // from the webview's register_projects flag.
         let claim = state.claim_plan(selection.plan_id)?;
+        if let Err(error) = ensure_restore_idle(&plan, claim.mode) {
+            // No writes yet. Give the user a fresh retry window even if the
+            // preview was near expiry when they first clicked Import.
+            claim.restore_available();
+            return Err(error);
+        }
         if let Some((source_os, schema, counts)) = &claim.package_facts {
             snapshot.source_os = Some(*source_os);
             snapshot.package_schema = Some(*schema);
@@ -998,6 +1010,7 @@ pub async fn apply_restore(
                 snapshot.transaction_id = Some(id);
                 snapshot.transaction_status = Some(status);
             },
+            || ensure_restore_idle(&plan, claim.mode),
             &mut progress,
         );
         if let Ok(report) = &result {
@@ -1841,13 +1854,42 @@ fn process_ids(status: Option<i32>, stdout: &[u8]) -> Result<Option<String>, Reh
 }
 
 #[cfg(target_os = "macos")]
-fn uses_codex_home(home: &Path, files: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    files.split(|byte| *byte == 0).any(|field| {
-        field
-            .strip_prefix(b"n")
-            .is_some_and(|name| Path::new(std::ffi::OsStr::from_bytes(name)).starts_with(home))
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileUse {
+    Full,
+    SessionExport,
+    SessionImport,
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_restore_idle(plan: &RestorePlan, mode: PackageMode) -> Result<(), RehomeError> {
+    let home = &plan.target_codex_home;
+    // A sessions-only manifest must not relax checks for a plan that writes plugins.
+    let session_targets = plan.operations.iter().all(|op| {
+        let Ok(path) = op.target.strip_prefix(home) else {
+            return false;
+        };
+        ["sessions", "archived_sessions", "attachments"]
+            .iter()
+            .any(|root| path.starts_with(root))
+            || matches!(
+                op.package_source.as_str(),
+                "codex/session_index.jsonl"
+                    | "codex/metadata/threads.json"
+                    | "codex/metadata/paginated-history.jsonl"
+            ) && path.components().count() == 1
+    });
+    let scope = if mode == PackageMode::SessionsOnly && session_targets {
+        ProfileUse::SessionImport
+    } else {
+        ProfileUse::Full
+    };
+    check_profile_handles(home, scope)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_restore_idle(plan: &RestorePlan, _mode: PackageMode) -> Result<(), RehomeError> {
+    ensure_codex_desktop_is_closed(&plan.target_codex_home)
 }
 
 #[cfg(target_os = "macos")]
@@ -1863,13 +1905,14 @@ fn matching_process_ids(pattern: &str) -> Result<Option<String>, RehomeError> {
 // Only show process names from a known set. Never include file paths, full
 // command lines or arguments in the user-facing list of processes.
 #[cfg(target_os = "macos")]
-fn session_export_blockers(home: &Path, files: &[u8]) -> Vec<String> {
+fn profile_blockers(home: &Path, files: &[u8], scope: ProfileUse) -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
     let mut blockers = Vec::new();
     let mut pid = None;
     let mut name = "Codex";
     let mut reported = false;
-    let mut cwd = false;
+    let mut chrome_helper = false;
+    let mut fd: &[u8] = &[];
     for field in files.split(|byte| *byte == 0) {
         // lsof -F0 puts a newline before each process or file descriptor.
         let field = field.strip_prefix(b"\n").unwrap_or(field);
@@ -1879,30 +1922,45 @@ fn session_export_blockers(home: &Path, files: &[u8]) -> Vec<String> {
                 .and_then(|s| s.parse::<u32>().ok());
             reported = false;
             name = "Codex";
-            cwd = false;
+            chrome_helper = false;
+            fd = &[];
         } else if let Some(command) = field.strip_prefix(b"c") {
-            name = if command.starts_with(b"ChatGPT") {
+            chrome_helper = command == b"ChatGPT for Chrome";
+            name = if chrome_helper {
+                "ChatGPT for Chrome"
+            } else if command.starts_with(b"ChatGPT") {
                 "ChatGPT"
             } else if command.starts_with(b"codex") {
                 "codex"
             } else {
                 "Codex"
             };
-        } else if let Some(fd) = field.strip_prefix(b"f") {
-            cwd = fd == b"cwd";
+        } else if let Some(descriptor) = field.strip_prefix(b"f") {
+            fd = descriptor;
         } else if let Some(path) = field.strip_prefix(b"n") {
             let path = Path::new(OsStr::from_bytes(path));
             let Ok(relative) = path.strip_prefix(home) else {
                 continue;
             };
-            // Chrome's ChatGPT helper can keep the plugin executable open
-            // after quitting Codex. Neither plugins nor temp files are part
-            // of conversations-only export. Keep unknown profile files guarded.
-            if reported
-                || cwd
-                || relative.starts_with("plugins/cache")
-                || relative.starts_with("tmp")
-            {
+            // The browser helper can outlive ChatGPT. Its working directory and
+            // mapped executable are not open session files. Keep checking all
+            // other descriptors, including other files opened by this same PID.
+            let unrelated = match scope {
+                ProfileUse::Full => false,
+                ProfileUse::SessionExport => {
+                    fd == b"cwd"
+                        || relative.starts_with("plugins/cache")
+                        || relative.starts_with("tmp")
+                }
+                ProfileUse::SessionImport => {
+                    chrome_helper
+                        && relative.starts_with("plugins/cache")
+                        && (fd == b"cwd"
+                            || (fd == b"txt"
+                                && relative.file_name() == Some(OsStr::new("ChatGPT for Chrome"))))
+                }
+            };
+            if reported || unrelated {
                 continue;
             }
             blockers.push(match pid {
@@ -1932,8 +1990,13 @@ fn codex_open_files() -> Result<Vec<u8>, RehomeError> {
 
 #[cfg(target_os = "macos")]
 fn ensure_session_export_idle(home: &Path) -> Result<(), RehomeError> {
+    check_profile_handles(home, ProfileUse::SessionExport)
+}
+
+#[cfg(target_os = "macos")]
+fn check_profile_handles(home: &Path, scope: ProfileUse) -> Result<(), RehomeError> {
     let home = fs::canonicalize(home).map_err(process_check_error)?;
-    let blockers = session_export_blockers(&home, &codex_open_files()?);
+    let blockers = profile_blockers(&home, &codex_open_files()?, scope);
     if !blockers.is_empty() {
         return Err(RehomeError::new(
             ErrorCode::CodexRunning,
@@ -1943,7 +2006,7 @@ fn ensure_session_export_idle(home: &Path) -> Result<(), RehomeError> {
     Ok(())
 }
 
-// Import and rollback still require the entire target profile to be idle.
+// Rollback always requires the entire target profile to be idle.
 #[cfg(target_os = "macos")]
 fn codex_desktop_is_running(home: &Path) -> Result<bool, RehomeError> {
     let files = codex_open_files()?;
@@ -1951,7 +2014,7 @@ fn codex_desktop_is_running(home: &Path) -> Result<bool, RehomeError> {
         return Ok(false);
     }
     let home = fs::canonicalize(home).map_err(process_check_error)?;
-    Ok(uses_codex_home(&home, &files))
+    Ok(!profile_blockers(&home, &files, ProfileUse::Full).is_empty())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1962,6 +2025,11 @@ fn codex_desktop_is_running(_home: &Path) -> Result<bool, RehomeError> {
 #[cfg(test)]
 mod grant_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    fn uses_codex_home(home: &Path, files: &[u8]) -> bool {
+        !profile_blockers(home, files, ProfileUse::Full).is_empty()
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1995,6 +2063,41 @@ mod grant_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn chrome_plugin_executable_alone_does_not_block_session_import() {
+        let home = Path::new("/test/me/.codex");
+        let helper = b"p42\0cChatGPT for Chrome\0\nfcwd\0n/test/me/.codex/plugins/cache/example/arm64\0\nftxt\0n/test/me/.codex/plugins/cache/example/arm64/ChatGPT for Chrome\0\n";
+        assert!(
+            profile_blockers(home, helper, ProfileUse::SessionImport).is_empty(),
+            "plugin executable blocked import"
+        );
+        assert!(uses_codex_home(home, helper));
+        for file in [
+            "state_5.sqlite-wal",
+            "thread_history_1.sqlite",
+            "session_index.jsonl",
+            "sessions/active.jsonl",
+            "archived_sessions/one.jsonl",
+            "plugins/cache/open",
+            "tmp/lock",
+            "other",
+        ] {
+            let mut files = helper.to_vec();
+            files.extend_from_slice(format!("f5\0n/test/me/.codex/{file}\0").as_bytes());
+            assert_eq!(
+                profile_blockers(home, &files, ProfileUse::SessionImport),
+                ["ChatGPT for Chrome (PID 42)"]
+            );
+        }
+        let mut files = helper.to_vec();
+        files.extend_from_slice(b"p43\0ccodex\0\nfcwd\0n/test/me/.codex/plugins/cache/example\0\nf6\0n/test/me/.codex/state_5.sqlite\0");
+        assert_eq!(
+            profile_blockers(home, &files, ProfileUse::SessionImport),
+            ["codex (PID 43)"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn session_export_ignores_plugin_and_temp_handles_but_keeps_real_writers_blocking() {
         let home = Path::new("/test/me/.codex");
         let unrelated = b"p11\0cChatGPT for Chrome\0\nfcwd\0n/test/me/.codex/plugins/cache/demo\0\nf1\0n/test/me/.codex/plugins/cache/demo/bin\0\np12\0ccodex\0\nf2\0n/test/me/.codex/tmp/demo\0";
@@ -2003,12 +2106,12 @@ mod grant_tests {
             "the import guard remains conservative"
         );
         assert!(
-            session_export_blockers(home, unrelated).is_empty(),
+            profile_blockers(home, unrelated, ProfileUse::SessionExport).is_empty(),
             "unrelated plugin/temp handles must not block session export"
         );
         let files = b"p11\0cChatGPT\0\nf1\0n/test/me/.codex/.codex-global-state.sqlite\0\np12\0ccodex\0\nf2\0n/test/me/.codex/state_5.sqlite-wal\0\nf3\0n/test/me/.codex/sessions/example.jsonl\0\np13\0cCodex\0\nf1\0n/test/me/.codex-other/state_5.sqlite\0";
         assert_eq!(
-            session_export_blockers(home, files),
+            profile_blockers(home, files, ProfileUse::SessionExport),
             ["ChatGPT (PID 11)", "codex (PID 12)"]
         );
     }
@@ -2246,6 +2349,27 @@ mod grant_tests {
     }
 
     #[test]
+    fn busy_preview_keeps_its_mode_and_gets_a_new_retry_window() {
+        let state = WorkflowState::default();
+        let id = Uuid::new_v4();
+        state.grant_plan(id, PathBuf::from("backups")).unwrap();
+        let old_expiry = Instant::now() + Duration::from_secs(10);
+        {
+            let mut grants = state.grants();
+            let grant = grants.plans.get_mut(&id).unwrap();
+            grant.value.mode = PackageMode::SessionsOnly;
+            grant.expires_at = old_expiry;
+        }
+        let claim = state.claim_plan(id).unwrap();
+        assert_eq!(claim.mode, PackageMode::SessionsOnly);
+        claim.restore_available();
+        assert!(state.grants().plans[&id].expires_at > old_expiry);
+        let retry = state.claim_plan(id).unwrap();
+        assert_eq!(retry.mode, PackageMode::SessionsOnly);
+        assert!(state.claim_plan(id).is_err());
+    }
+
+    #[test]
     fn pruning_expired_capabilities_keeps_in_flight_restore_plans() {
         let plan_id = Uuid::new_v4();
         let mut grants = WorkflowGrants::default();
@@ -2253,6 +2377,7 @@ mod grant_tests {
             plan_id,
             Timed {
                 value: RestorePlanGrant {
+                    mode: PackageMode::Full,
                     backup_root: PathBuf::from("C:\\backups"),
                     state: GrantState::InFlight,
                     package_facts: None,

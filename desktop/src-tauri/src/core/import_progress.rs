@@ -53,7 +53,7 @@ pub struct ImportProgress {
     pub elapsed_ms: u64,
 }
 
-pub(crate) struct ImportReporter<'a> {
+pub struct ImportReporter<'a> {
     send: Option<&'a mut dyn FnMut(ImportProgress)>,
     started: Instant,
     stage_started: Instant,

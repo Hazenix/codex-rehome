@@ -1560,6 +1560,42 @@ fn leading_bom_session_restores_and_verifies() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn a_profile_reopened_during_verification_stops_before_backup_and_can_retry(
+) -> Result<(), Box<dyn Error>> {
+    use rehome_desktop_lib::core::{
+        error::RehomeError,
+        import_progress::{ImportReporter, ImportStage},
+        restore::apply_restore_by_id_with_progress,
+    };
+    let harness = RestoreHarness::new(DatabaseSchema::Compatible)?;
+    let reopened = std::cell::Cell::new(false);
+    let error = apply_restore_by_id_with_progress(
+        harness.plan.plan_id,
+        harness.options(),
+        |_, _| panic!("the transaction must not have started"),
+        || {
+            assert!(reopened.get());
+            Err(RehomeError::new(
+                ErrorCode::CodexRunning,
+                "profile reopened",
+            ))
+        },
+        &mut ImportReporter::new(&mut |event| {
+            if event.stage == ImportStage::CheckingChats {
+                reopened.set(true);
+            }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::CodexRunning);
+    assert!(!harness.transactions_dir().exists());
+    assert!(!harness.backup_root.exists());
+    apply_restore_by_id(harness.plan.plan_id, harness.options())?;
+    assert_eq!(harness.single_journal_status()?, RecoveryStatus::Committed);
+    Ok(())
+}
+
+#[test]
 fn opaque_plan_id_applies_the_server_held_plan() -> Result<(), Box<dyn Error>> {
     let harness = RestoreHarness::new(DatabaseSchema::Compatible)?;
 

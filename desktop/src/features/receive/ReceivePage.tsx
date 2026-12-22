@@ -92,6 +92,11 @@ export default function ReceivePage({
     "idle" | "inspecting" | "selecting" | "planning" | "restoring"
   >("idle");
   const [error, setError] = useState<string | null>(null);
+  const [profileIssue, setProfileIssue] = useState<{
+    message: string;
+    supportId: string | null;
+  } | null>(null);
+  const issueRef = useRef<HTMLParagraphElement>(null);
   const [supportId, setSupportId] = useState<string | null>(null);
   const [registrationStatuses, setRegistrationStatuses] = useState<
     Record<string, string>
@@ -102,6 +107,7 @@ export default function ReceivePage({
   function startProgress(next: Exclude<typeof phase, "idle">) {
     const generation = ++requestGeneration.current;
     setProgress(null);
+    setProfileIssue(null);
     setPhase(next);
     onOperationStart();
     // Inspecting a sessions-only package can immediately start a second IPC
@@ -260,8 +266,22 @@ export default function ReceivePage({
       setReport(restored);
       setStep("result");
     } catch (caught) {
-      // A failed attempt consumes its capability and may have rolled back writes.
-      // Re-plan against the current files instead of retrying the stale snapshot.
+      // Busy checks run before the transaction. The server keeps this plan
+      // available and validates it again on retry.
+      if (
+        typeof caught === "object" &&
+        caught !== null &&
+        "code" in caught &&
+        caught.code === "codex_running"
+      ) {
+        setCodexClosed(false);
+        setProfileIssue({
+          message: errorMessage(caught),
+          supportId: supportIdFromError(caught),
+        });
+        return;
+      }
+      // Other failures can involve writes or rollback and require a fresh plan.
       clearRestoreSelection();
       setStep("location");
       setSupportId(supportIdFromError(caught));
@@ -326,8 +346,9 @@ export default function ReceivePage({
   );
 
   useEffect(() => {
-    if (!error && !supportId) headingRef.current?.focus();
-  }, [step, phase, error, supportId]);
+    if (profileIssue && !supportId) issueRef.current?.focus();
+    else if (!error && !supportId) headingRef.current?.focus();
+  }, [step, phase, error, supportId, profileIssue]);
   const busy = phase !== "idle" || opening !== null;
   const stepLabel = t(
     {
@@ -342,6 +363,8 @@ export default function ReceivePage({
     if (step === "package") onHome();
     else if (step === "location") setStep("package");
     else if (step === "review") {
+      setProfileIssue(null);
+      setSupportId(null);
       setPlan(null);
       setCodexClosed(false);
       setStep("location");
@@ -693,6 +716,22 @@ export default function ReceivePage({
                   )}
                 </p>
               )}
+              {profileIssue && (
+                <p ref={issueRef} tabIndex={-1} className="status-error" role="alert">
+                  {profileIssue.message}
+                  <br />
+                  {t("本次尚未写入。已保留预览，请在退出占用程序后重新确认并导入。")}
+                  {profileIssue.supportId && !supportId && (
+                    <button
+                      type="button"
+                      className="icon-text-button"
+                      onClick={() => setSupportId(profileIssue.supportId)}
+                    >
+                      {t("查看求助方案")}
+                    </button>
+                  )}
+                </p>
+              )}
               <label className="confirmation-row">
                 <input
                   type="checkbox"
@@ -704,7 +743,7 @@ export default function ReceivePage({
                 <span>
                   <strong>{t("当前 Codex 工作已保存")}</strong>
                   <small>
-                    {t("请保存工作并完全退出 Codex 后再导入。")}
+                    {t("请保存工作并完全退出 Codex 和 ChatGPT 后再导入。")}
                   </small>
                 </span>
               </label>
@@ -718,7 +757,7 @@ export default function ReceivePage({
               onClick={() => void handleRestore()}
             >
               <Play aria-hidden="true" />
-              {t("导入到 Codex")}
+              {t(profileIssue ? "重新检查并导入" : "导入到 Codex")}
             </button>
           </footer>
         </section>
