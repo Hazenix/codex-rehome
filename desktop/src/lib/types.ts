@@ -127,6 +127,18 @@ export interface CreatePackageRequest {
   generated_image_ids: string[];
 }
 
+export interface ExportProgress {
+  stage: "choosing" | "scanning" | "project_files" | "index" | "conversations"
+    | "merging" | "attachment_scan" | "attachments" | "dependencies"
+    | "history_scan" | "history" | "extras" | "writing" | "checking"
+    | "verifying" | "finishing";
+  completed: number;
+  total: number;
+  stage_ms: number;
+  elapsed_ms: number;
+  verification_remaining_ms?: number | null;
+}
+
 export interface CreatePackageReport {
   export_history?: ExportHistory;
   package_path: string;

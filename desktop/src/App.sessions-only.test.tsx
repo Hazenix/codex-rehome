@@ -37,7 +37,7 @@ it("exports only conversations while retaining project identity and hiding optio
     include_project_files: false, project_ids: [],
     conversation_ids: [inventory.conversations[0].task_id],
     skill_ids: [], plugin_ids: [], generated_image_ids: [],
-  });
+  }, expect.any(Function));
 });
 
 it("previews selected existing project folders rather than the unused project-copy root", async () => {

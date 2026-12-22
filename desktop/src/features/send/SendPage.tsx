@@ -23,6 +23,7 @@ import {
 
 import StepBar from "../../components/StepBar";
 import SelectionCheckbox from "../../components/SelectionCheckbox";
+import ExportProgressPanel from "./ExportProgressPanel";
 import { createPackage, discoverCodex, openPath, rememberExportPackage } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import SupportPanel from "../support/SupportPanel";
@@ -32,6 +33,7 @@ import {
   type CodexInventory,
   type ConversationEntry,
   type CreatePackageReport,
+  type ExportProgress,
   type OptionalContentEntry,
 } from "../../lib/types";
 
@@ -97,6 +99,7 @@ export default function SendPage({
   const [images, setImages] = useState<Set<string>>(new Set());
   const [report, setReport] = useState<CreatePackageReport | null>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [lookup, setLookup] = useState<"scan" | "record" | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState<number | null>(null);
@@ -324,6 +327,7 @@ export default function SendPage({
       const required = sourceDependencies(inventory, pending);
       if (required.cycle || required.missing.length > 0) return;
     }
+    setProgress(null);
     setBusy(true);
     onOperationStart();
     try {
@@ -334,7 +338,7 @@ export default function SendPage({
         skill_ids: [...skills],
         plugin_ids: [...plugins],
         generated_image_ids: [...images],
-      });
+      }, setProgress);
       if (created) {
         if (created.export_history) {
           onInventoryChange({ ...inventory, export_history: created.export_history });
@@ -434,15 +438,12 @@ export default function SendPage({
     );
   if (busy)
     return (
-      <div className="page processing-page" aria-busy="true">
-        <LoaderCircle className="processing-icon spin" aria-hidden="true" />
+      <div className="page processing-page export-processing" aria-busy="true">
         <h1 ref={headingRef} tabIndex={-1}>
           {t("正在创建迁移包")}
         </h1>
-        <p role="status">
-          {t("正在创建迁移包。内容较多时可能需要几分钟，请保持 ReHome 打开。")}
-        </p>
         <p className="muted">{summary}</p>
+        <ExportProgressPanel progress={progress} />
       </div>
     );
   if (report)

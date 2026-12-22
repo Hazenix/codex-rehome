@@ -3,16 +3,14 @@ use crate::core::{
     bridge::register_project_with_detected_cli,
     discovery::{discover_codex as core_discover_codex, resolve_codex_home, DiscoveryContext},
     error::{ErrorCode, RehomeError},
+    export_progress::{ExportProgress, ExportStage, Reporter},
     models::{
         CodexInventory, ContentCounts, CreatePackageReport, CreatePackageRequest,
         FileConflictResolution, PackageMode, PackagePreview, ProjectEntry, RecoveryStatus,
         RegistrationStatus, RestoreOptions, RestorePlan, RestoreReport, RollbackReport, SourceOs,
         TargetInventory, TransactionHistory, TransactionSummary,
     },
-    package::{
-        create_package_replacing as core_create_package_replacing,
-        create_package_with_project_references_replacing, inspect_package as core_inspect_package,
-    },
+    package::{create_verified_package_replacing, inspect_package as core_inspect_package},
     planner::{
         build_restore_plan_with_options as core_build_restore_plan, workspace_relative_parts,
         RestorePlanningOptions,
@@ -493,9 +491,15 @@ pub async fn create_package(
     window: WebviewWindow,
     state: State<'_, WorkflowState>,
     selection: CreatePackageSelection,
+    on_progress: tauri::ipc::Channel<ExportProgress>,
 ) -> Result<Option<CreatedPackage>, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Export, state.support.clone(), move |snapshot| {
+        // Losing the window must not abort or invalidate an export in progress.
+        let mut notify = |event| {
+            let _ = on_progress.send(event);
+        };
+        let mut progress = Reporter::new(&mut notify);
         // Check before asking for a filename. The user can quit Codex without
         // losing the selection or approving replacement of an existing file.
         if !selection.include_project_files {
@@ -503,6 +507,7 @@ pub async fn create_package(
             snapshot.codex_home = Some(home.clone());
             ensure_session_export_idle(&home)?;
         }
+        progress.begin(ExportStage::Choosing, 0);
         let Some(selected) = app
             .dialog()
             .file()
@@ -518,6 +523,7 @@ pub async fn create_package(
             return Ok(None);
         };
         let output_path = canonical_save_path(selected)?;
+        progress.begin(ExportStage::Scanning, 0);
         snapshot.package_path = Some(output_path.clone());
         let inventory = core_discover_codex(None)?;
         snapshot.codex_home = Some(inventory.codex_home.clone());
@@ -531,12 +537,9 @@ pub async fn create_package(
         };
         let request = resolve_create_package_request(&inventory, selection, output_path)?;
         // The native save dialog only returns an existing filename after the user confirms replace.
-        let report = if let Some(references) = references {
-            create_package_with_project_references_replacing(request, &references)?
-        } else {
-            core_create_package_replacing(request)?
-        };
-        let preview = core_inspect_package(&report.package_path)?;
+        let (report, preview) =
+            create_verified_package_replacing(request, references.as_deref(), &mut progress)?;
+        progress.begin(ExportStage::Finishing, 0);
         let canonical = canonical_existing_file(&report.package_path)?;
         let reveal_id = state.grant_inspected_package(canonical, preview.archive_hash.clone())?;
         // Only the validated contents count. A failed ledger write must not

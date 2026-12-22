@@ -4,6 +4,7 @@
 //! are materialized into the portable, one-rollout-per-thread package format.
 use super::{
     error::{ErrorCode, RehomeError},
+    export_progress::{ExportStage, Reporter},
     history_export::requires_projection,
     lineage,
     models::ConversationEntry,
@@ -272,6 +273,7 @@ impl Catalog {
         &self,
         staging: &Path,
         chats: &[ConversationEntry],
+        progress: &mut Reporter<'_>,
     ) -> Result<Layouts, RehomeError> {
         let paths: HashMap<_, _> = chats
             .iter()
@@ -283,8 +285,10 @@ impl Catalog {
             .map(|chat| (chat.task_id, self.required_chat(chat.task_id)))
             .collect::<BTreeMap<_, _>>();
         let mut layouts = Layouts::new();
+        progress.begin(ExportStage::Merging, chats.len() as u64);
         for owner in lineage::ordered(&graph)? {
             let Some(&active) = self.active.get(&owner) else {
+                progress.advance(1);
                 continue;
             };
             let node = &self.segments[&active];
@@ -301,6 +305,7 @@ impl Catalog {
                             && node.fork.is_some_and(|fork| fork != b.thread_id)
                 });
             if !needs_merge {
+                progress.advance(1);
                 continue;
             }
             let mut pieces = self.chain(active, &selected)?;
@@ -349,6 +354,7 @@ impl Catalog {
             }
             let layout = assemble(&paths[&owner], owner, &pieces, skip_to, inherited)?;
             layouts.insert(owner, layout);
+            progress.advance(1);
         }
         Ok(layouts)
     }

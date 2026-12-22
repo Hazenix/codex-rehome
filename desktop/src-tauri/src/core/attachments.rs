@@ -3,6 +3,7 @@ use crate::core::{
     discovery::StateDatabaseSnapshot,
     error::{ErrorCode, RehomeError},
     exclusions::is_forbidden,
+    export_progress::{ExportStage, Reporter},
     models::{ConversationEntry, PlannedSession, ReferenceRewrite, ReferenceRewriteKind},
     package::VerifiedPayload,
     paths::normalize_entry,
@@ -58,9 +59,11 @@ pub(crate) fn collect(
     database: Option<&Path>,
     conversations: &[ConversationEntry],
     staging: &Path,
+    progress: &mut Reporter<'_>,
 ) -> Result<AttachmentManifest, RehomeError> {
     let mut manifest = AttachmentManifest::default();
     let mut references = BTreeSet::new();
+    progress.begin(ExportStage::AttachmentScan, conversations.len() as u64);
     for conversation in conversations {
         visit_jsonl(
             fs::File::open(staging.join(&conversation.archive_path)).map_err(failed)?,
@@ -73,6 +76,7 @@ pub(crate) fn collect(
                 Ok(())
             },
         )?;
+        progress.advance(1);
     }
     if let Some(database) = database {
         let snapshot = StateDatabaseSnapshot::create(database).map_err(failed)?;
@@ -122,6 +126,9 @@ pub(crate) fn collect(
         return Err(invalid("too many selected attachment references"));
     }
     let mut snapshots: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if !references.is_empty() {
+        progress.begin(ExportStage::Attachments, references.len() as u64);
+    }
     for (thread_id, source_path) in references {
         let (archive_path, content_hash) = match snapshots.get(&source_path) {
             Some(value) => value.clone(),
@@ -137,6 +144,7 @@ pub(crate) fn collect(
             archive_path,
             content_hash,
         });
+        progress.advance(1);
     }
     Ok(manifest)
 }

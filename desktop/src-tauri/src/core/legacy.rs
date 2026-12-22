@@ -64,7 +64,10 @@ struct ProjectSource {
     package_name: String,
 }
 
-pub(crate) fn inspect_schema_v3(path: &Path) -> Result<Option<VerifiedPackage>, RehomeError> {
+pub(crate) fn inspect_schema_v3(
+    path: &Path,
+    progress: &mut super::export_progress::Reporter<'_>,
+) -> Result<Option<VerifiedPackage>, RehomeError> {
     let archive_metadata = fs::metadata(path)
         .map_err(|error| invalid(format!("could not inspect package: {error}")))?;
     let archive_size_bytes = archive_metadata.len();
@@ -73,7 +76,7 @@ pub(crate) fn inspect_schema_v3(path: &Path) -> Result<Option<VerifiedPackage>, 
         .map_err(|error| invalid(format!("could not inspect package: {error}")))?;
     let mut file = fs::File::open(path)
         .map_err(|error| invalid(format!("could not open package: {error}")))?;
-    let archive_hash = hash_file(&mut file)?;
+    let archive_hash = hash_reader(&mut progress.track(&mut file))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| invalid(format!("could not rewind package: {error}")))?;
     let mut archive = ZipArchive::new(file)
@@ -710,10 +713,6 @@ fn read_archive_entry_limited(
         )));
     }
     Ok(bytes)
-}
-
-fn hash_file(file: &mut fs::File) -> Result<String, RehomeError> {
-    hash_reader(file)
 }
 
 fn hash_reader(reader: &mut impl Read) -> Result<String, RehomeError> {

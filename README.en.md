@@ -22,7 +22,13 @@ Choose **Conversations only** on export and select the chats to carry. The resul
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Use the desktop build from this branch. The **Conversation migration edition R4** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+Use the desktop build from this branch. The **Conversation migration edition R5** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+
+### Track export progress
+
+Timing starts after you choose where to save. Both manual and remaining-chat exports show the current operation, progress bar and elapsed time. The percentage tracks each operation separately, using counts of chats or attachment references during collection and bytes when writing.
+
+During collection and writing, estimates cover the current operation. During verification, the bar combines the temporary and saved file checks. ReHome times sequential reads and individual chat checks separately to estimate the remaining export time. The second pass also uses the measured duration of the first. Wait for confirmation that the package has been created before closing the app.
 
 ### Export in batches
 

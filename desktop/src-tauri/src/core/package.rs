@@ -5,6 +5,7 @@ use crate::core::{
     },
     error::{ErrorCode, RehomeError},
     exclusions::is_forbidden,
+    export_progress::{ExportStage, Reporter},
     models::{
         ContentCounts, ConversationEntry, CreatePackageReport, CreatePackageRequest,
         ExclusionSummary, PackageManifest, PackageMode, PackagePreview, ProjectEntry,
@@ -84,7 +85,7 @@ const EXCLUSION_RULES: &[&str] = &[
 ];
 
 pub fn create_package(request: CreatePackageRequest) -> Result<CreatePackageReport, RehomeError> {
-    create_package_with_overwrite(request, false, None)
+    create_package_with_overwrite(request, false, None, &mut Reporter::default())
 }
 
 /// Creates a package after the desktop save dialog has explicitly confirmed replacement.
@@ -92,7 +93,7 @@ pub fn create_package(request: CreatePackageRequest) -> Result<CreatePackageRepo
 pub fn create_package_replacing(
     request: CreatePackageRequest,
 ) -> Result<CreatePackageReport, RehomeError> {
-    create_package_with_overwrite(request, true, None)
+    create_package_with_overwrite(request, true, None, &mut Reporter::default())
 }
 
 /// Export workspace identities without reading or carrying any workspace files.
@@ -100,20 +101,34 @@ pub fn create_package_with_project_references(
     request: CreatePackageRequest,
     references: &[ProjectEntry],
 ) -> Result<CreatePackageReport, RehomeError> {
-    create_package_with_overwrite(request, false, Some(references))
+    create_package_with_overwrite(request, false, Some(references), &mut Reporter::default())
 }
 
 pub fn create_package_with_project_references_replacing(
     request: CreatePackageRequest,
     references: &[ProjectEntry],
 ) -> Result<CreatePackageReport, RehomeError> {
-    create_package_with_overwrite(request, true, Some(references))
+    create_package_with_overwrite(request, true, Some(references), &mut Reporter::default())
+}
+
+/// Only the desktop save dialog authorizes replacing an existing package.
+pub(crate) fn create_verified_package_replacing(
+    request: CreatePackageRequest,
+    references: Option<&[ProjectEntry]>,
+    progress: &mut Reporter<'_>,
+) -> Result<(CreatePackageReport, PackagePreview), RehomeError> {
+    let report = create_package_with_overwrite(request, true, references, progress)?;
+    // Recheck the published file, using the same work count as its temporary copy.
+    progress.begin(ExportStage::Verifying, progress.total);
+    let preview = inspect_with_progress(&report.package_path, progress)?.preview;
+    Ok((report, preview))
 }
 
 fn create_package_with_overwrite(
     request: CreatePackageRequest,
     replace_existing: bool,
     project_references: Option<&[ProjectEntry]>,
+    progress: &mut Reporter<'_>,
 ) -> Result<CreatePackageReport, RehomeError> {
     validate_output_path(&request.output_path, replace_existing)?;
     let (inventory, rollouts) = discover_for_export(request.codex_home.clone())?;
@@ -184,11 +199,13 @@ fn create_package_with_overwrite(
                 staging.path(),
                 &mut payloads,
                 &mut counts,
+                progress,
             )?
         };
         excluded_files += project_exclusions.0;
         excluded_bytes += project_exclusions.1;
 
+        progress.begin(ExportStage::Index, 0);
         let index_metadata = read_selected_session_index(
             inventory.session_index_path.as_deref(),
             &request.conversation_ids,
@@ -231,9 +248,10 @@ fn create_package_with_overwrite(
             staging.path(),
             &mut payloads,
             &mut counts,
+            progress,
         )?;
 
-        let layouts = rollouts.materialize(staging.path(), &conversations)?;
+        let layouts = rollouts.materialize(staging.path(), &conversations, progress)?;
         for chat in &mut conversations {
             if layouts.contains_key(&chat.task_id) {
                 let path = staging.path().join(&chat.archive_path);
@@ -255,6 +273,7 @@ fn create_package_with_overwrite(
                 inventory.state_db_path.as_deref(),
                 &conversations,
                 staging.path(),
+                progress,
             )?
         } else {
             crate::core::attachments::AttachmentManifest::default()
@@ -282,6 +301,7 @@ fn create_package_with_overwrite(
             )?;
         }
 
+        progress.begin(ExportStage::Dependencies, conversations.len() as u64);
         let graph = conversations
             .iter()
             .map(|conversation| {
@@ -335,6 +355,7 @@ fn create_package_with_overwrite(
                     ));
                 }
             }
+            progress.advance(1);
         }
 
         let complete_index = complete_session_index(&index_metadata, &conversations)?;
@@ -367,6 +388,7 @@ fn create_package_with_overwrite(
                 staging.path(),
                 &conversations,
                 &layouts,
+                progress,
             )? {
                 payloads.insert(
                     crate::core::history_export::HISTORY_SOURCE.to_owned(),
@@ -378,6 +400,7 @@ fn create_package_with_overwrite(
             }
         }
 
+        progress.begin(ExportStage::Extras, 0);
         if !request.skill_paths.is_empty() {
             counts.skills = stage_selected_skill_trees(
                 &request.skill_paths,
@@ -451,6 +474,7 @@ fn create_package_with_overwrite(
             &request.output_path,
             &payloads,
             replace_existing,
+            progress,
         )?;
         let bytes_written = fs::metadata(&request.output_path)
             .map_err(|error| {
@@ -592,7 +616,14 @@ pub fn inspect_package(path: &Path) -> Result<PackagePreview, RehomeError> {
 }
 
 pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackage, RehomeError> {
-    if let Some(package) = crate::core::legacy::inspect_schema_v3(path)? {
+    inspect_with_progress(path, &mut Reporter::default())
+}
+
+fn inspect_with_progress(
+    path: &Path,
+    progress: &mut Reporter<'_>,
+) -> Result<VerifiedPackage, RehomeError> {
+    if let Some(package) = crate::core::legacy::inspect_schema_v3(path, progress)? {
         return Ok(package);
     }
     let archive_metadata = fs::metadata(path)
@@ -601,7 +632,7 @@ pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackag
     let archive_modified = archive_metadata.modified().map_err(io_package_error)?;
     let mut file = fs::File::open(path)
         .map_err(|error| package_invalid(format!("could not open package: {error}")))?;
-    let archive_hash = hash_archive_file(&mut file)?;
+    let archive_hash = hash_archive_file(&mut progress.track(&mut file))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| package_invalid(format!("could not rewind package: {error}")))?;
     let mut archive = ZipArchive::new(file)
@@ -654,13 +685,14 @@ pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackag
             .checked_add(entry.size())
             .ok_or_else(|| package_invalid("ZIP uncompressed size exceeds the inspection limit"))?;
         file_paths.insert(normalized.clone());
+        let size_bytes = entry.size();
+        let mut entry = progress.track(&mut entry);
         match normalized.as_str() {
             "manifest.json" => manifest_bytes = Some(read_control_entry(&mut entry, &normalized)?),
             "checksums.sha256" => {
                 checksum_bytes = Some(read_control_entry(&mut entry, &normalized)?)
             }
             _ => {
-                let size_bytes = entry.size();
                 let content_hash = hash_reader(&mut entry)?;
                 payload_hashes.insert(normalized.clone(), content_hash.clone());
                 payloads.insert(
@@ -714,12 +746,14 @@ pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackag
     let mut planning_payloads = BTreeMap::new();
     let mut session_payloads = BTreeMap::new();
     let mut planning_metadata_bytes = 0;
+    progress.begin_chat_checks(manifest.conversations.len(), archive_metadata.len());
     for source in planning_sources {
         let mut entry = archive.by_name(&source).map_err(|error| {
             package_invalid(format!(
                 "could not reopen verified planning payload: {error}"
             ))
         })?;
+        let mut entry = progress.track(&mut entry);
         let payload = payloads
             .get(&source)
             .ok_or_else(|| package_invalid("verified planning payload metadata is missing"))?;
@@ -731,6 +765,7 @@ pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackag
             )?;
             planning_payloads.insert(source.clone(), session.summary.clone());
             session_payloads.insert(source, session);
+            progress.chat_checked();
         } else {
             let bytes = read_planning_entry(&mut entry, &source)?;
             planning_metadata_bytes =
@@ -743,7 +778,7 @@ pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackag
     let mut file = archive.into_inner();
     file.seek(SeekFrom::Start(0))
         .map_err(|error| package_invalid(format!("could not rewind package: {error}")))?;
-    let final_archive_hash = hash_archive_file(&mut file)?;
+    let final_archive_hash = hash_archive_file(&mut progress.track(&mut file))?;
     if final_archive_hash != archive_hash {
         return Err(package_invalid(
             "package changed while it was being inspected",
@@ -929,7 +964,11 @@ fn stage_projects(
     staging_root: &Path,
     payloads: &mut PayloadCollection,
     counts: &mut ContentCounts,
+    progress: &mut Reporter<'_>,
 ) -> Result<(Vec<ProjectEntry>, (u64, u64)), RehomeError> {
+    if !project_paths.is_empty() {
+        progress.begin(ExportStage::ProjectFiles, 0);
+    }
     let mut projects = Vec::new();
     let mut excluded_files = 0_u64;
     let mut excluded_bytes = 0_u64;
@@ -994,6 +1033,7 @@ fn stage_projects(
                 .len();
             file_count += 1;
             content_bytes += length;
+            progress.advance(1);
         }
 
         let name = canonical
@@ -1034,6 +1074,7 @@ fn stage_conversations(
     staging_root: &Path,
     payloads: &mut PayloadCollection,
     counts: &mut ContentCounts,
+    progress: &mut Reporter<'_>,
 ) -> Result<Vec<ConversationEntry>, RehomeError> {
     let selected: HashSet<Uuid> = selection.selected_ids.iter().copied().collect();
     if selected.len() != selection.selected_ids.len() {
@@ -1056,6 +1097,7 @@ fn stage_conversations(
             .push((source.clone(), session.fields));
     }
 
+    progress.begin(ExportStage::Conversations, selected.len() as u64);
     for task_id in selected.iter().copied() {
         let task_candidates = candidates
             .remove(&task_id)
@@ -1130,6 +1172,7 @@ fn stage_conversations(
             archive_path,
             classification: conversation_classification(&session_value),
         });
+        progress.advance(1);
     }
 
     conversations.sort_by_key(|conversation| conversation.task_id);
@@ -1677,13 +1720,31 @@ fn write_archive_atomically(
     output_path: &Path,
     payloads: &PayloadCollection,
     replace_existing: bool,
+    progress: &mut Reporter<'_>,
 ) -> Result<(), RehomeError> {
     let output_parent = usable_parent(output_path);
     let mut temporary = NamedTempFile::new_in(output_parent)
         .map_err(|error| archive_output_io_error(error, "could not create package temp file"))?;
+    let entries = staged_archive_entries(staging_root, payloads)?;
+    let payload_bytes = entries.iter().map(|entry| entry.size).sum::<u64>();
+    // Inspection reads every entry once, then reopens the planning payloads.
+    let planning_bytes = entries
+        .iter()
+        .filter(|entry| {
+            entry.name.starts_with("codex/sessions/")
+                || entry.name.starts_with("codex/archived_sessions/")
+                || matches!(
+                    entry.name.as_str(),
+                    "codex/session_index.jsonl"
+                        | "codex/metadata/threads.json"
+                        | crate::core::attachments::SOURCE
+                )
+        })
+        .map(|entry| entry.size)
+        .sum::<u64>();
+    progress.begin(ExportStage::Writing, payload_bytes);
     {
         let mut writer = ZipWriter::new(temporary.as_file_mut());
-        let entries = staged_archive_entries(staging_root, payloads)?;
         for entry in entries {
             let options = stable_options(entry.permissions, entry.size);
             if entry.is_directory {
@@ -1696,7 +1757,8 @@ fn write_archive_atomically(
                     .map_err(zip_package_error)?;
                 let mut source = fs::File::open(staging_root.join(Path::new(&entry.name)))
                     .map_err(io_package_error)?;
-                io::copy(&mut source, &mut writer).map_err(io_package_error)?;
+                io::copy(&mut progress.track(&mut source), &mut writer)
+                    .map_err(io_package_error)?;
             }
         }
         writer.finish().map_err(zip_package_error)?;
@@ -1704,7 +1766,18 @@ fn write_archive_atomically(
     temporary.as_file().sync_all().map_err(io_package_error)?;
     // 各文件分别合规时，合计的规划元数据仍可能超限。替换旧包前按接收端规则检查完整临时包。
     if replace_existing {
-        inspect_package(temporary.path())?;
+        // The schema probe plus the before/after digests each read the whole ZIP.
+        let archive_size = temporary
+            .as_file()
+            .metadata()
+            .map_err(io_package_error)?
+            .len();
+        let verify_bytes = archive_size
+            .saturating_mul(3)
+            .saturating_add(payload_bytes)
+            .saturating_add(planning_bytes);
+        progress.begin(ExportStage::Checking, verify_bytes);
+        inspect_with_progress(temporary.path(), progress)?;
     }
     publish_archive(temporary.path(), output_path, replace_existing)
         .map_err(|error| archive_output_io_error(error, "could not atomically publish package"))?;
@@ -2181,7 +2254,7 @@ mod authenticated_payload_tests {
     }
 }
 
-fn hash_archive_file(file: &mut fs::File) -> Result<String, RehomeError> {
+fn hash_archive_file(file: &mut impl Read) -> Result<String, RehomeError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
     let mut bytes_read = 0_u64;
@@ -3038,9 +3111,14 @@ mod archive_entry_tests {
         // 模拟暂存完成后，ZIP 内容无法通过接收端校验的情况。
         write_staged_bytes(staging.path(), "checksums.sha256", b"")?;
         write_staged_bytes(staging.path(), "manifest.json", b"{}")?;
-        let error =
-            write_archive_atomically(staging.path(), &existing, &PayloadCollection::new()?, true)
-                .unwrap_err();
+        let error = write_archive_atomically(
+            staging.path(),
+            &existing,
+            &PayloadCollection::new()?,
+            true,
+            &mut Reporter::default(),
+        )
+        .unwrap_err();
         assert!(
             error.message.contains("manifest.json is invalid"),
             "{error}"

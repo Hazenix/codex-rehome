@@ -2,6 +2,7 @@
 use super::{
     discovery::StateDatabaseSnapshot,
     error::{ErrorCode, RehomeError},
+    export_progress::{ExportStage, Reporter},
     models::ConversationEntry,
     segments::{Layouts, Span},
     session::session_metadata_from_value,
@@ -117,7 +118,13 @@ fn stage(
     staging: &Path,
     chats: &[ConversationEntry],
 ) -> Result<Option<String>, RehomeError> {
-    stage_with_layouts(home, staging, chats, &Layouts::new())
+    stage_with_layouts(
+        home,
+        staging,
+        chats,
+        &Layouts::new(),
+        &mut Reporter::default(),
+    )
 }
 
 pub(super) fn stage_with_layouts(
@@ -125,9 +132,11 @@ pub(super) fn stage_with_layouts(
     staging: &Path,
     chats: &[ConversationEntry],
     layouts: &Layouts,
+    progress: &mut Reporter<'_>,
 ) -> Result<Option<String>, RehomeError> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
+    progress.begin(ExportStage::HistoryScan, chats.len() as u64);
     for chat in chats {
         if !seen.insert(chat.task_id) {
             return Err(invalid("selected conversation identities are duplicated"));
@@ -167,11 +176,13 @@ pub(super) fn stage_with_layouts(
                 has_realtime,
             });
         }
+        progress.advance(1);
     }
     if selected.is_empty() {
         return Ok(None);
     }
 
+    progress.begin(ExportStage::History, selected.len() as u64);
     let database = home.join("thread_history_1.sqlite");
     if !database.is_file() {
         return Err(invalid("thread_history_1.sqlite is missing for selected paginated conversations; preserve the source history and rebuild it in Codex before exporting"));
@@ -232,6 +243,7 @@ pub(super) fn stage_with_layouts(
                 &mut interrupted,
             )?;
         }
+        progress.advance(1);
     }
     writer.flush().map_err(invalid)?;
     let hash = format!("{:x}", writer.hash.clone().finalize());
@@ -698,7 +710,14 @@ mod tests {
                     },
                 ],
             };
-            stage_with_layouts(&home, &staging, &chats, &Layouts::from([(owner, layout)])).unwrap();
+            stage_with_layouts(
+                &home,
+                &staging,
+                &chats,
+                &Layouts::from([(owner, layout)]),
+                &mut Reporter::default(),
+            )
+            .unwrap();
             let output = fs::read_to_string(staging.join(HISTORY_SOURCE)).unwrap();
             assert!(!output.contains("hidden-"));
             let turns = output

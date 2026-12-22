@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
@@ -60,7 +60,7 @@ it("saves only the remaining readable chats in one click, then rescans for a new
   expect(api.createPackage).toHaveBeenCalledExactlyOnceWith({
     include_project_files: false, project_ids: [], conversation_ids: [archived.task_id, unassigned.task_id],
     skill_ids: [], plugin_ids: [], generated_image_ids: [],
-  });
+  }, expect.any(Function));
   expect(screen.getByText(/本次扫描还有 0 个/)).toBeVisible();
   api.discoverCodex.mockResolvedValue({ ...scanned, export_history: all });
   await user.click(button("继续导出"));
@@ -73,6 +73,25 @@ it("saves only the remaining readable chats in one click, then rescans for a new
   await user.click(button("重新扫描"));
   await user.click(button("一键补导未导出对话（1）"));
   expect(api.createPackage.mock.lastCall?.[0].conversation_ids).toEqual(["new"]);
+});
+
+it("tracks real bytes during a supplemental export and resets on cancellation and retry", async () => {
+  const user = await startExport();
+  let cancel!: (value: null) => void;
+  api.createPackage.mockImplementation(() => new Promise((resolve) => { cancel = resolve; }));
+  await user.click(button("一键补导未导出对话（2）"));
+  const progress = () => screen.getByRole("progressbar", { name: "当前步骤进度" });
+  const update = api.createPackage.mock.calls[0][1];
+  act(() => update({ stage: "writing", completed: 1048576, total: 4194304, elapsed_ms: 8100, stage_ms: 100 }));
+  expect(screen.getByText("1.0 MB / 4.0 MB")).toBeVisible();
+  expect(progress()).toHaveAttribute("value", "25");
+  expect(screen.getByText("正在估算时间")).toBeVisible();
+  await act(async () => cancel(null));
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  await user.click(button("选择保存位置并创建"));
+  expect(progress()).not.toHaveAttribute("value");
+  expect(screen.queryByText("1.0 MB / 4.0 MB")).toBeNull();
+  await act(async () => cancel(null));
 });
 
 it("uses only a verified previous package and keeps the batch after cancellation or failure", async () => {

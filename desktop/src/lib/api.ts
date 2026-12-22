@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import type {
   CodexInventory,
@@ -6,6 +6,7 @@ import type {
   CreatePackageReport,
   CreatePackageRequest,
   ExportHistory,
+  ExportProgress,
   FileConflictResolution,
   PackagePreview,
   RegistrationStatus,
@@ -38,8 +39,17 @@ export function discoverCodex(): Promise<CodexInventory> {
   return invoke("discover_codex");
 }
 
-export function createPackage(selection: CreatePackageRequest): Promise<CreatePackageReport | null> {
-  return invoke("create_package", { selection });
+export async function createPackage(
+  selection: CreatePackageRequest,
+  onProgress: (progress: ExportProgress) => void,
+): Promise<CreatePackageReport | null> {
+  const channel = new Channel<ExportProgress>(onProgress);
+  try {
+    return await invoke<CreatePackageReport | null>("create_package", { selection, onProgress: channel });
+  } finally {
+    // An IPC message queued before a failure or cancellation must not update a retry.
+    channel.onmessage = () => {};
+  }
 }
 
 export function inspectPackage(): Promise<PackagePreview | null> {

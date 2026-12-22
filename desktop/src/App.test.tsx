@@ -351,6 +351,7 @@ describe("ReHome Desktop workflows", () => {
           (conversation) => conversation.task_id,
         ),
       }),
+      expect.any(Function),
     );
   });
 
@@ -376,7 +377,7 @@ describe("ReHome Desktop workflows", () => {
       skill_ids: [],
       plugin_ids: [],
       generated_image_ids: [],
-    });
+    }, expect.any(Function));
   });
 
   it("does not misreport deferred project file counts as zero files", async () => {
@@ -584,8 +585,35 @@ describe("ReHome Desktop workflows", () => {
     expect(
       within(screen.getByRole("main")).getByRole("status"),
     ).toHaveTextContent(
-      "正在创建迁移包。内容较多时可能需要几分钟，请保持 ReHome 打开。",
+      "正在准备导出",
     );
+    const bar = screen.getByRole("progressbar", { name: "当前步骤进度" });
+    expect(bar).not.toHaveAttribute("value");
+    const updateProgress = api.createPackage.mock.calls[0][1];
+    act(() => updateProgress({
+      stage: "conversations", completed: 938, total: 3752, stage_ms: 10000, elapsed_ms: 14000,
+    }));
+    expect(bar).toHaveAttribute("value", "25");
+    expect(screen.getByText("938 / 3752 个对话")).toBeVisible();
+    expect(screen.getByText("当前步骤还需约 00:30")).toBeVisible();
+    act(() => updateProgress({
+      stage: "checking", completed: 50, total: 100, stage_ms: 5000, elapsed_ms: 42000,
+      verification_remaining_ms: null,
+    }));
+    expect(bar).toHaveAttribute("value", "25");
+    expect(screen.getByText("正在估算时间")).toBeVisible();
+    act(() => updateProgress({
+      stage: "checking", completed: 65, total: 100, stage_ms: 9000, elapsed_ms: 46000,
+      verification_remaining_ms: 103200,
+    }));
+    expect(screen.getByText("预计导出还需约 01:44")).toBeVisible();
+    act(() => updateProgress({
+      stage: "verifying", completed: 50, total: 100, stage_ms: 5000, elapsed_ms: 52000,
+      verification_remaining_ms: 42000,
+    }));
+    expect(bar).toHaveAttribute("value", "75");
+    expect(screen.getByText("预计导出还需约 00:42")).toBeVisible();
+    expect(screen.getByText("已用时 00:52")).toBeVisible();
     expect(
       within(screen.getByRole("contentinfo", { name: "版本与更新" })).getByRole(
         "button",
@@ -595,6 +623,7 @@ describe("ReHome Desktop workflows", () => {
     expect(screen.getByRole("button", { name: "更多选项" })).toBeDisabled();
 
     await act(async () => pending.resolve(null));
+    expect(screen.queryByRole("progressbar", { name: "当前步骤进度" })).toBeNull();
   });
 
   it("blocks migration controls while an update is being installed", async () => {
@@ -644,7 +673,7 @@ describe("ReHome Desktop workflows", () => {
       skill_ids: [inventory.skills[0].content_id],
       plugin_ids: [],
       generated_image_ids: [],
-    });
+    }, expect.any(Function));
   });
 
   it("labels main and subagent conversations and selects only recommended main tasks", async () => {

@@ -5,6 +5,7 @@ pub mod configuration;
 pub mod discovery;
 pub mod error;
 pub mod exclusions;
+pub mod export_progress;
 pub(crate) mod history_export;
 pub(crate) mod history_import;
 pub(crate) mod legacy;
