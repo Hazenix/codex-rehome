@@ -66,7 +66,7 @@ struct ProjectSource {
 
 pub(crate) fn inspect_schema_v3(
     path: &Path,
-    progress: &mut super::export_progress::Reporter<'_>,
+    progress: &mut impl super::package::InspectionProgress,
 ) -> Result<Option<VerifiedPackage>, RehomeError> {
     let archive_metadata = fs::metadata(path)
         .map_err(|error| invalid(format!("could not inspect package: {error}")))?;
@@ -76,6 +76,8 @@ pub(crate) fn inspect_schema_v3(
         .map_err(|error| invalid(format!("could not inspect package: {error}")))?;
     let mut file = fs::File::open(path)
         .map_err(|error| invalid(format!("could not open package: {error}")))?;
+    use super::import_progress::ImportStage;
+    progress.begin_inspection_phase(ImportStage::Reading, archive_size_bytes);
     let archive_hash = hash_reader(&mut progress.track(&mut file))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| invalid(format!("could not rewind package: {error}")))?;
@@ -114,6 +116,7 @@ pub(crate) fn inspect_schema_v3(
     let mut files = BTreeMap::new();
     let mut total_bytes = 0_u64;
     let mut forbidden_files_total = 0_u64;
+    progress.begin_inspection_phase(ImportStage::Entries, archive.len() as u64);
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -123,6 +126,7 @@ pub(crate) fn inspect_schema_v3(
             return Err(invalid("legacy ZIP has entries outside its package root"));
         };
         if logical_name.is_empty() || entry.is_dir() {
+            progress.entry_checked();
             continue;
         }
         total_bytes = total_bytes
@@ -134,6 +138,7 @@ pub(crate) fn inspect_schema_v3(
         }
         let size = entry.size();
         let hash = hash_reader(&mut entry)?;
+        progress.entry_checked();
         if files
             .insert(
                 logical_name.clone(),
@@ -201,6 +206,7 @@ pub(crate) fn inspect_schema_v3(
 
     let mut conversations = Vec::new();
     let mut seen_sessions = HashSet::new();
+    progress.begin_chat_checks(session_candidates.len(), archive_size_bytes);
     for (modern, archive_name) in session_candidates {
         let payload = payloads
             .get(&modern)
@@ -209,6 +215,7 @@ pub(crate) fn inspect_schema_v3(
             .by_name(&archive_name)
             .map_err(|error| invalid(format!("could not reopen legacy session: {error}")))?;
         let streamed = SessionPayload::capture(&mut entry, payload)?;
+        progress.chat_checked();
         let Some(session) = parse_session_metadata(&streamed.summary) else {
             continue;
         };

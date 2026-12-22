@@ -1,10 +1,7 @@
 //! Per-export counters only. No paths, conversation IDs or message content
 //! cross the progress channel.
 use serde::Serialize;
-use std::{
-    io::{self, Read},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -125,20 +122,6 @@ impl<'a> Reporter<'a> {
         self.emit(now);
     }
 
-    pub fn begin_chat_checks(&mut self, chats: usize, archive_size: u64) {
-        let timing = &mut self.verification;
-        timing.chats = chats as u64;
-        timing.scan_ms = self.stage_started.elapsed().as_millis() as u64;
-        // Estimate the final full-archive digest from the initial streaming reads.
-        timing.tail_ms = timing.scan_ms.saturating_mul(archive_size) / self.completed.max(1);
-    }
-
-    pub fn chat_checked(&mut self) {
-        let timing = &mut self.verification;
-        timing.checked += 1;
-        timing.chat_ms = self.stage_started.elapsed().as_millis() as u64 - timing.scan_ms;
-    }
-
     pub fn advance(&mut self, amount: u64) {
         if amount == 0 || self.send.is_none() {
             return;
@@ -174,25 +157,24 @@ impl<'a> Reporter<'a> {
             });
         }
     }
+}
 
-    pub fn track<R: Read>(&mut self, reader: R) -> CountedReader<'_, 'a, R> {
-        CountedReader {
-            reader,
-            progress: self,
-        }
+impl super::package::InspectionProgress for Reporter<'_> {
+    fn bytes_read(&mut self, count: u64) {
+        self.advance(count);
     }
-}
+    fn begin_chat_checks(&mut self, chats: usize, archive_size: u64) {
+        let timing = &mut self.verification;
+        timing.chats = chats as u64;
+        timing.scan_ms = self.stage_started.elapsed().as_millis() as u64;
+        // Estimate the final full-archive digest from the initial streaming reads.
+        timing.tail_ms = timing.scan_ms.saturating_mul(archive_size) / self.completed.max(1);
+    }
 
-pub(crate) struct CountedReader<'r, 'a, R> {
-    reader: R,
-    progress: &'r mut Reporter<'a>,
-}
-
-impl<R: Read> Read for CountedReader<'_, '_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(buffer)?;
-        self.progress.advance(count as u64);
-        Ok(count)
+    fn chat_checked(&mut self) {
+        let timing = &mut self.verification;
+        timing.checked += 1;
+        timing.chat_ms = self.stage_started.elapsed().as_millis() as u64 - timing.scan_ms;
     }
 }
 

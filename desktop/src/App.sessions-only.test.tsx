@@ -54,7 +54,7 @@ it("previews selected existing project folders rather than the unused project-co
     rollbackResult={null} onOperationStart={noop} onOperationEnd={noop}
     onHome={noop} onHistory={noop} /></I18nProvider>);
   await user.click(screen.getByRole("button", { name: "选择迁移包" }));
-  expect(api.selectRestoreDestinations).toHaveBeenCalledWith(expect.any(String), true);
+  expect(api.selectRestoreDestinations).toHaveBeenCalledWith(expect.any(String), true, expect.any(Function));
   await user.click(screen.getByRole("button", { name: "继续" }));
   await user.click(screen.getByRole("button", { name: "选择已有项目目录" }));
   expect(screen.getByText(destination)).toBeVisible();

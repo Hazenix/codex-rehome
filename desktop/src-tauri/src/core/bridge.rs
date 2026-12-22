@@ -1,11 +1,12 @@
 use crate::core::{
     error::{ErrorCode, RehomeError},
     history_export::HISTORY_SOURCE,
+    import_progress::{ImportReporter, ImportStage, ImportStep},
     models::{
         ChangeKind, PlannedOperation, PlannedSession, ReferenceRewrite, RegistrationStatus,
         RestorePlan, SessionAction, SourceOs,
     },
-    package::inspect_package_for_planning,
+    package::inspect_with_progress,
     planner::rewrite_jsonl_payload,
     session::session_history_mode,
     stable_fs::PinnedParent,
@@ -296,24 +297,26 @@ pub fn rewrite_session_jsonl(
 }
 
 pub fn apply_bridge_plan(plan: &RestorePlan) -> Result<BridgeApplyReport, RehomeError> {
-    apply_bridge_plan_with_lock_token(plan, None, |_| Ok(()))
+    apply_bridge_plan_with_lock_token(plan, None, &mut ImportReporter::default(), |_| Ok(()))
 }
 
 pub(crate) fn apply_bridge_plan_for_transaction(
     plan: &RestorePlan,
     transaction_id: Uuid,
+    progress: &mut ImportReporter<'_>,
     on_applied: impl FnMut(&Path) -> Result<(), RehomeError>,
 ) -> Result<BridgeApplyReport, RehomeError> {
     let token = transaction_id.to_string();
-    apply_bridge_plan_with_lock_token(plan, Some(&token), on_applied)
+    apply_bridge_plan_with_lock_token(plan, Some(&token), progress, on_applied)
 }
 
 fn apply_bridge_plan_with_lock_token(
     plan: &RestorePlan,
     lock_token: Option<&str>,
+    progress: &mut ImportReporter<'_>,
     mut on_applied: impl FnMut(&Path) -> Result<(), RehomeError>,
 ) -> Result<BridgeApplyReport, RehomeError> {
-    let verified = inspect_package_for_planning(&plan.package_path)?;
+    let verified = inspect_with_progress(&plan.package_path, progress)?;
     if verified.preview.archive_hash != plan.archive_hash {
         return Err(package_invalid(
             "restore plan archive hash does not match the package on disk",
@@ -324,6 +327,7 @@ fn apply_bridge_plan_with_lock_token(
             "restore plan package ID does not match the package on disk",
         ));
     }
+    progress.begin(ImportStage::Sessions, plan.sessions.len() as u64);
     let mut sessions_written = 0;
     for session in &plan.sessions {
         let operation = required_operation(plan, &session.package_source)?;
@@ -335,6 +339,7 @@ fn apply_bridge_plan_with_lock_token(
         if session.action == SessionAction::Skip {
             ensure_safe_codex_target(&plan.target_codex_home, &session.target)?;
             validate_operation_state(operation)?;
+            progress.advance(1);
             continue;
         }
         ensure_writable_change(operation)?;
@@ -357,6 +362,7 @@ fn apply_bridge_plan_with_lock_token(
             on_applied(&previous.target)?;
             on_applied(&operation.target)?;
             sessions_written += 1;
+            progress.advance(1);
             continue;
         }
         let (rewritten, final_hash) = verified
@@ -373,10 +379,13 @@ fn apply_bridge_plan_with_lock_token(
         guard.commit_file(operation, rewritten.path())?;
         on_applied(&operation.target)?;
         sessions_written += 1;
+        progress.advance(1);
     }
 
+    progress.step(ImportStep::Merging);
     let mut index_entries_merged = 0;
     if let Some(operation) = operation_for(plan, "codex/session_index.jsonl") {
+        progress.begin(ImportStage::Index, 0);
         ensure_writable_change(operation)?;
         let guard =
             TargetReplacementGuard::acquire(&plan.target_codex_home, operation, lock_token)?;
@@ -404,6 +413,7 @@ fn apply_bridge_plan_with_lock_token(
 
     let mut sqlite_threads_imported = 0;
     if let Some(operation) = operation_for(plan, "codex/metadata/threads.json") {
+        progress.begin(ImportStage::Threads, 0);
         ensure_writable_change(operation)?;
         let package_bytes =
             verified.authenticated_planning_payload("codex/metadata/threads.json")?;
@@ -422,16 +432,20 @@ fn apply_bridge_plan_with_lock_token(
             &plan.target_codex_home,
             operation,
             package_bytes,
-            &plan.sessions,
-            &plan.reference_rewrites,
-            &history_modes,
+            ThreadImport {
+                sessions: &plan.sessions,
+                rewrites: &plan.reference_rewrites,
+                history_modes: &history_modes,
+            },
             lock_token,
+            progress,
         );
         on_applied(&operation.target)?;
         sqlite_threads_imported = import_result?;
     }
 
     if let Some(operation) = operation_for(plan, HISTORY_SOURCE) {
+        progress.begin(ImportStage::ReadingHistory, 0);
         ensure_writable_change(operation)?;
         if operation.target != plan.target_codex_home.join(HISTORY_DATABASE) {
             return Err(restore_failed(
@@ -448,18 +462,19 @@ fn apply_bridge_plan_with_lock_token(
         let scratch = tempfile::tempdir_in(crate::core::package::private_app_temp_root()?)
             .map_err(history_io_error)?;
         let mut payload = tempfile::tempfile_in(scratch.path()).map_err(history_io_error)?;
-        verified
-            .open_payload_archive()?
-            .write_payload(HISTORY_SOURCE, &mut payload)?;
+        let mut archive = verified.open_payload_archive(progress)?;
+        progress.begin(ImportStage::ReadingHistory, 0);
+        archive.write_payload(HISTORY_SOURCE, &mut payload)?;
         payload.rewind().map_err(history_io_error)?;
         let _guard =
             TargetReplacementGuard::acquire(&plan.target_codex_home, operation, lock_token)?;
         reject_hard_linked_sqlite(&operation.target)?;
-        let result = crate::core::history_import::merge(
+        let result = crate::core::history_import::merge_with_progress(
             &operation.target,
             BufReader::new(payload),
             &sessions,
             &plan.reference_rewrites,
+            progress,
         );
         // SQLite may checkpoint a pre-existing WAL even if the import fails.
         on_applied(&operation.target)?;
@@ -699,21 +714,33 @@ pub fn import_sqlite_threads(
         parent,
         &operation,
         package_bytes,
-        sessions,
-        rewrites,
-        &HashMap::new(),
+        ThreadImport {
+            sessions,
+            rewrites,
+            history_modes: &HashMap::new(),
+        },
         None,
+        &mut ImportReporter::default(),
     )
+}
+
+struct ThreadImport<'a> {
+    sessions: &'a [PlannedSession],
+    rewrites: &'a [ReferenceRewrite],
+    history_modes: &'a HashMap<Uuid, Option<&'static str>>,
 }
 
 fn import_sqlite_threads_for_operation(
     root: &Path,
     operation: &PlannedOperation,
     package_bytes: &[u8],
-    sessions: &[PlannedSession],
-    rewrites: &[ReferenceRewrite],
-    history_modes: &HashMap<Uuid, Option<&'static str>>,
+    ThreadImport {
+        sessions,
+        rewrites,
+        history_modes,
+    }: ThreadImport<'_>,
     lock_token: Option<&str>,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<usize, RehomeError> {
     ensure_safe_codex_target(root, &operation.target)?;
     reject_hard_linked_sqlite(&operation.target)?;
@@ -754,6 +781,7 @@ fn import_sqlite_threads_for_operation(
             "target Codex threads table has no id column",
         ));
     }
+    progress.begin(ImportStage::Threads, rows.len() as u64);
     for row in &mut rows {
         crate::core::projects::prepare_import(&transaction, row)?;
         crate::core::sidebar::prepare_import(&transaction, row, sessions)?;
@@ -765,6 +793,7 @@ fn import_sqlite_threads_for_operation(
                 "restored sidebar metadata does not match its conversation",
             ));
         }
+        progress.advance(1);
     }
     crate::core::projects::restore_import_order(&transaction, &rows)?;
     transaction.commit().map_err(|error| {

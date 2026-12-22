@@ -2,12 +2,13 @@ use crate::core::{
     attachments, bridge,
     error::{ErrorCode, RehomeError},
     history_export::HISTORY_SOURCE,
+    import_progress::{ImportReporter, ImportStage, ImportStep},
     models::{
         BridgeVerificationRequirements, ChangeKind, FileConflictResolution, PackageMode,
         PackagePreview, PlannedOperation, PlannedSession, ProjectEntry, ReferenceRewrite,
         ReferenceRewriteKind, RestorePlan, SessionAction, SourceOs, TargetInventory,
     },
-    package::{inspect_package_for_planning, VerifiedPackage, VerifiedPayload},
+    package::{inspect_with_progress, VerifiedPackage, VerifiedPayload},
     paths::normalize_entry,
     projects,
     session::{parse_session_metadata, session_history_mode},
@@ -97,11 +98,31 @@ pub fn build_restore_plan_with_options(
     conflict_resolution: Option<FileConflictResolution>,
     options: &RestorePlanningOptions,
 ) -> Result<RestorePlan, RehomeError> {
+    build_restore_plan_with_progress(
+        package,
+        target,
+        projects_root,
+        conflict_resolution,
+        options,
+        &mut ImportReporter::default(),
+    )
+}
+
+pub(crate) fn build_restore_plan_with_progress(
+    package: &PackagePreview,
+    target: &TargetInventory,
+    projects_root: &Path,
+    conflict_resolution: Option<FileConflictResolution>,
+    options: &RestorePlanningOptions,
+    progress: &mut ImportReporter<'_>,
+) -> Result<RestorePlan, RehomeError> {
     validate_plan_inputs(package, target, projects_root)?;
     validate_root_ancestry(&target.codex_home, target.target_os)?;
     validate_root_ancestry(projects_root, target.target_os)?;
     validate_root_separation(&target.codex_home, projects_root, target.target_os)?;
-    let verified = inspect_package_for_planning(&package.package_path)?;
+    progress.step(ImportStep::Comparing);
+    let verified = inspect_with_progress(&package.package_path, progress)?;
+    progress.begin(ImportStage::CheckingTarget, 0);
     if verified.preview != *package {
         return Err(package_invalid(
             "package changed after it was inspected or the preview was altered",
@@ -251,6 +272,7 @@ pub fn build_restore_plan_with_options(
         None
     };
     let batch = PlanningMetadata::open(&verified, thread_database.as_deref(), &target.codex_home)?;
+    progress.begin(ImportStage::ComparingChats, order.len() as u64);
     for id in order {
         let conversation = by_id[&id];
         if let Some(parent) = lineage[&id].filter(|parent| deferred_ids.contains(parent)) {
@@ -261,6 +283,7 @@ pub fn build_restore_plan_with_options(
                 required_source_id: Some(parent),
             });
             consumed.insert(conversation.archive_path.clone());
+            progress.advance(1);
             continue;
         }
         let payload = payloads.get(&conversation.archive_path).ok_or_else(|| {
@@ -415,6 +438,7 @@ pub fn build_restore_plan_with_options(
                 required_source_id: None,
             });
             consumed.insert(conversation.archive_path.clone());
+            progress.advance(1);
             continue;
         }
         let mut move_from = None;
@@ -521,8 +545,10 @@ pub fn build_restore_plan_with_options(
             action,
         });
         consumed.insert(conversation.archive_path.clone());
+        progress.advance(1);
     }
 
+    progress.begin(ImportStage::Finishing, 0);
     drop(batch);
     for source in [SESSION_INDEX_SOURCE, THREAD_METADATA_SOURCE, HISTORY_SOURCE] {
         if payloads.contains_key(source) {

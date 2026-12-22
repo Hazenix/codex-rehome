@@ -127,6 +127,19 @@ export interface CreatePackageRequest {
   generated_image_ids: string[];
 }
 
+export interface ImportProgress {
+  step: "opening" | "mapping" | "preview" | "comparing" | "preparing" | "writing" | "merging" | "verifying";
+  stage: "reading" | "digest" | "entries" | "checking_chats" | "final_digest"
+    | "scanning" | "choosing_folder" | "comparing_chats" | "checking_target"
+    | "backup" | "files" | "sessions" | "index" | "threads" | "reading_history"
+    | "history_positions" | "history_rows" | "verifying_files" | "verifying_chats" | "verifying_metadata"
+    | "finishing" | "rolling_back";
+  completed: number;
+  total: number;
+  stage_ms: number;
+  elapsed_ms: number;
+}
+
 export interface ExportProgress {
   stage: "choosing" | "scanning" | "project_files" | "index" | "conversations"
     | "merging" | "attachment_scan" | "attachments" | "dependencies"

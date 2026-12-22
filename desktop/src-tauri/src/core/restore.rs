@@ -9,12 +9,13 @@ use crate::core::{
     },
     error::{ErrorCode, RehomeError},
     history_export::HISTORY_SOURCE,
+    import_progress::{ImportReporter, ImportStage, ImportStep},
     models::{
         ChangeKind, PendingRecovery, ProjectRegistration, RecoveryStatus, ReferenceRewriteKind,
         RegistrationStatus, RestoreOptions, RestorePlan, RestoreReport, RollbackReport, SourceOs,
         TransactionHistory, TransactionSummary, VerificationReport,
     },
-    package::{inspect_package_for_planning, VerifiedPackage},
+    package::{inspect_with_progress, VerifiedPackage},
     paths::restore_target_root,
     planner::workspace_roots_are_mapped,
     session::session_history_mode,
@@ -41,7 +42,13 @@ pub fn apply_restore(
     options: RestoreOptions,
 ) -> Result<RestoreReport, RehomeError> {
     let plan = crate::core::plan_store::load_exact(&plan)?;
-    apply_server_plan(plan, options, register_project_with_detected_cli, |_, _| {})
+    apply_server_plan(
+        plan,
+        options,
+        register_project_with_detected_cli,
+        |_, _| {},
+        &mut ImportReporter::default(),
+    )
 }
 
 pub fn apply_restore_by_id(
@@ -49,7 +56,13 @@ pub fn apply_restore_by_id(
     options: RestoreOptions,
 ) -> Result<RestoreReport, RehomeError> {
     let plan = crate::core::plan_store::load(plan_id)?;
-    apply_server_plan(plan, options, register_project_with_detected_cli, |_, _| {})
+    apply_server_plan(
+        plan,
+        options,
+        register_project_with_detected_cli,
+        |_, _| {},
+        &mut ImportReporter::default(),
+    )
 }
 
 pub fn apply_restore_by_id_observed(
@@ -57,8 +70,23 @@ pub fn apply_restore_by_id_observed(
     options: RestoreOptions,
     observer: impl FnMut(Uuid, RecoveryStatus),
 ) -> Result<RestoreReport, RehomeError> {
+    apply_restore_by_id_with_progress(plan_id, options, observer, &mut ImportReporter::default())
+}
+
+pub(crate) fn apply_restore_by_id_with_progress(
+    plan_id: Uuid,
+    options: RestoreOptions,
+    observer: impl FnMut(Uuid, RecoveryStatus),
+    progress: &mut ImportReporter<'_>,
+) -> Result<RestoreReport, RehomeError> {
     let plan = crate::core::plan_store::load(plan_id)?;
-    apply_server_plan(plan, options, register_project_with_detected_cli, observer)
+    apply_server_plan(
+        plan,
+        options,
+        register_project_with_detected_cli,
+        observer,
+        progress,
+    )
 }
 
 pub fn apply_restore_with_registrar(
@@ -67,7 +95,13 @@ pub fn apply_restore_with_registrar(
     registrar: impl FnMut(SourceOs, &Path) -> RegistrationStatus,
 ) -> Result<RestoreReport, RehomeError> {
     let plan = crate::core::plan_store::load_exact(&plan)?;
-    apply_server_plan(plan, options, registrar, |_, _| {})
+    apply_server_plan(
+        plan,
+        options,
+        registrar,
+        |_, _| {},
+        &mut ImportReporter::default(),
+    )
 }
 
 fn apply_server_plan(
@@ -75,6 +109,7 @@ fn apply_server_plan(
     options: RestoreOptions,
     mut registrar: impl FnMut(SourceOs, &Path) -> RegistrationStatus,
     mut observer: impl FnMut(Uuid, RecoveryStatus),
+    progress: &mut ImportReporter<'_>,
 ) -> Result<RestoreReport, RehomeError> {
     if !options.codex_closed_confirmed {
         return Err(RehomeError::new(
@@ -82,8 +117,9 @@ fn apply_server_plan(
             "restore requires confirmation that current Codex work is saved",
         ));
     }
+    progress.step(ImportStep::Preparing);
     validate_plan(&plan)?;
-    let verified = inspect_package_for_planning(&plan.package_path)?;
+    let verified = inspect_with_progress(&plan.package_path, progress)?;
     validate_package_identity(&plan, &verified)?;
     if verified.preview.forbidden_files_total > 0 {
         return Err(RehomeError::new(
@@ -92,10 +128,20 @@ fn apply_server_plan(
         ));
     }
     validate_preserved_targets(&plan)?;
-    let mut transaction = prepare_transaction(&plan, &options.backup_root)?;
+    let mut transaction = prepare_transaction(&plan, &options.backup_root, progress)?;
     observer(transaction.journal.transaction_id, RecoveryStatus::Prepared);
 
-    let result = apply_transaction(&plan, &options, &verified, &mut transaction, &mut registrar);
+    let result = apply_transaction(
+        &plan,
+        &options,
+        &verified,
+        &mut transaction,
+        &mut registrar,
+        progress,
+    );
+    if result.is_err() {
+        progress.begin(ImportStage::RollingBack, 0);
+    }
     match result {
         Ok(report) => {
             observer(report.transaction_id, RecoveryStatus::Committed);
@@ -154,12 +200,14 @@ fn apply_transaction(
     verified: &VerifiedPackage,
     transaction: &mut PreparedTransaction,
     registrar: &mut impl FnMut(SourceOs, &Path) -> RegistrationStatus,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<RestoreReport, RehomeError> {
     update_status(transaction, RecoveryStatus::Applying)?;
     let transaction_id = transaction.journal.transaction_id;
+    progress.step(ImportStep::Writing);
     let (mut restored_files, mut restored_bytes) =
-        apply_regular_files(plan, verified, transaction)?;
-    let bridge = apply_bridge_plan_for_transaction(plan, transaction_id, |target| {
+        apply_regular_files(plan, verified, transaction, progress)?;
+    let bridge = apply_bridge_plan_for_transaction(plan, transaction_id, progress, |target| {
         record_applied_mutation(transaction, target)
     })
     .map_err(|error| {
@@ -187,7 +235,8 @@ fn apply_transaction(
     restored_bytes += changed_target_bytes(plan)?;
 
     update_status(transaction, RecoveryStatus::Verifying)?;
-    let verification = verify_restore(plan, verified);
+    progress.step(ImportStep::Verifying);
+    let verification = verify_restore(plan, verified, progress);
     // Read-only SQLite verification can create WAL/SHM files after the bridge
     // recorded its applied state. Record those effects on every outcome,
     // including a row-read error, before committing or attempting rollback.
@@ -202,6 +251,7 @@ fn apply_transaction(
             "restore verification did not pass: {verification:?}"
         )));
     }
+    progress.begin(ImportStage::Finishing, 0);
     ensure_applied_states(transaction)?;
     update_status(transaction, RecoveryStatus::Committed)?;
     let registrations = register_projects(plan, options, verified, registrar);
@@ -289,16 +339,23 @@ fn apply_regular_files(
     plan: &RestorePlan,
     verified: &VerifiedPackage,
     transaction: &mut PreparedTransaction,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<(u64, u64), RehomeError> {
     let mut restored_files = 0_u64;
     let mut restored_bytes = 0_u64;
-    let mut payload_archive = verified.open_payload_archive()?;
-    for operation in &plan.operations {
-        if !matches!(operation.action, ChangeKind::Add | ChangeKind::Update)
-            || is_bridge_operation(plan, &operation.package_source)
-        {
-            continue;
-        }
+    let files = plan
+        .operations
+        .iter()
+        .filter(|op| {
+            matches!(op.action, ChangeKind::Add | ChangeKind::Update)
+                && !is_bridge_operation(plan, &op.package_source)
+        })
+        .collect::<Vec<_>>();
+    let mut payload_archive = verified.open_payload_archive(progress)?;
+    if !files.is_empty() {
+        progress.begin(ImportStage::Files, files.len() as u64);
+    }
+    for operation in files {
         let mut staged = NamedTempFile::new().map_err(|error| {
             restore_failed(format!("could not stage restored payload: {error}"))
         })?;
@@ -321,6 +378,7 @@ fn apply_regular_files(
         )?;
         record_applied_mutation(transaction, &operation.target)?;
         restored_files += 1;
+        progress.advance(1);
         restored_bytes = restored_bytes
             .checked_add(bytes)
             .ok_or_else(|| restore_failed("restored byte count overflowed"))?;
@@ -362,23 +420,26 @@ fn changed_target_bytes(plan: &RestorePlan) -> Result<u64, RehomeError> {
 fn verify_restore(
     plan: &RestorePlan,
     verified: &VerifiedPackage,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<VerificationReport, RehomeError> {
-    let current = inspect_package_for_planning(&plan.package_path)?;
+    let current = inspect_with_progress(&plan.package_path, progress)?;
     let package_checksum_valid = current.preview.checksum_valid
         && current.preview.manifest.package_id == plan.package_id
         && current
             .preview
             .archive_hash
             .eq_ignore_ascii_case(&plan.archive_hash);
-    let files_valid = verify_plain_files(plan, verified)?;
-    let sessions_valid = plan.sessions.iter().try_fold(true, |valid, session| {
-        Ok::<_, RehomeError>(
-            valid
-                && hash_optional_file(&session.target)?.is_some_and(|hash| {
-                    hash.eq_ignore_ascii_case(&session.expected_final_content_hash)
-                }),
-        )
-    })?;
+    let files_valid = verify_plain_files(plan, verified, progress)?;
+    progress.begin(ImportStage::VerifyingChats, plan.sessions.len() as u64);
+    let mut sessions_valid = true;
+    for session in &plan.sessions {
+        sessions_valid = hash_optional_file(&session.target)?
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&session.expected_final_content_hash));
+        if !sessions_valid {
+            break;
+        }
+        progress.advance(1);
+    }
     let sessions_valid = sessions_valid
         && plan
             .operations
@@ -387,7 +448,8 @@ fn verify_restore(
             .try_fold(true, |valid, operation| {
                 Ok::<_, RehomeError>(valid && hash_optional_file(&operation.target)?.is_none())
             })?;
-    let bridge = verify_bridge_metadata(plan, verified)?;
+    progress.begin(ImportStage::VerifyingMetadata, 0);
+    let bridge = verify_bridge_metadata(plan, verified, progress)?;
     let forbidden_files_absent = current.preview.forbidden_files_total == 0;
     let project_files_valid = verify_project_files(plan, verified)?;
     Ok(VerificationReport {
@@ -404,17 +466,27 @@ fn verify_restore(
     })
 }
 
-fn verify_plain_files(plan: &RestorePlan, verified: &VerifiedPackage) -> Result<bool, RehomeError> {
-    for operation in &plan.operations {
-        if operation.action == ChangeKind::Conflict
-            || is_bridge_operation(plan, &operation.package_source)
-        {
-            continue;
-        }
+fn verify_plain_files(
+    plan: &RestorePlan,
+    verified: &VerifiedPackage,
+    progress: &mut ImportReporter<'_>,
+) -> Result<bool, RehomeError> {
+    let files = plan
+        .operations
+        .iter()
+        .filter(|op| {
+            op.action != ChangeKind::Conflict && !is_bridge_operation(plan, &op.package_source)
+        })
+        .collect::<Vec<_>>();
+    if !files.is_empty() {
+        progress.begin(ImportStage::VerifyingFiles, files.len() as u64);
+    }
+    for operation in files {
         if operation.action == ChangeKind::Preserve {
             if !preserved_target_matches(operation)? {
                 return Ok(false);
             }
+            progress.advance(1);
             continue;
         }
         let expected = &verified
@@ -427,6 +499,7 @@ fn verify_plain_files(plan: &RestorePlan, verified: &VerifiedPackage) -> Result<
         {
             return Ok(false);
         }
+        progress.advance(1);
     }
     Ok(true)
 }
@@ -505,6 +578,7 @@ struct BridgeVerification {
 fn verify_bridge_metadata(
     plan: &RestorePlan,
     verified: &VerifiedPackage,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<BridgeVerification, RehomeError> {
     let index_rows = read_index_rows(plan)?;
     let sqlite_rows = read_sqlite_rows(plan)?;
@@ -563,6 +637,7 @@ fn verify_bridge_metadata(
         }
     }
 
+    progress.begin(ImportStage::VerifyingMetadata, plan.sessions.len() as u64);
     for session in &plan.sessions {
         let expected_project_paths = plan
             .reference_rewrites
@@ -575,6 +650,7 @@ fn verify_bridge_metadata(
             .map(|rewrite| rewrite.to.as_str())
             .collect::<Vec<_>>();
         if expected_project_paths.is_empty() {
+            progress.advance(1);
             continue;
         }
         let session_file = crate::core::rollout::open(&session.target).map_err(|error| {
@@ -618,6 +694,7 @@ fn verify_bridge_metadata(
                 && (!requires_sqlite || sqlite_cwd == Some(*expected))
         });
         mapping_valid &= mapped;
+        progress.advance(1);
     }
 
     Ok(BridgeVerification {

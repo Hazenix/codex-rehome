@@ -28,6 +28,12 @@ In R7 you can choose project folders as soon as package inspection finishes. Loo
 
 When Codex compresses or decompresses a conversation after discovery, ReHome checks the new sibling file and its conversation ID before retrying. If the original disappears without a verifiable replacement, export stops and shows the affected ID. Keep your source data, fully quit Codex and ChatGPT, and retry the export.
 
+### Track import progress
+
+After you choose a `.rehome` file, ReHome shows progress for reading the package, verifying it and checking each conversation. It checks for package changes again when matching folders and preparing the preview. Conversations are written only after you confirm the import. You can then follow backup, file writes, index updates and final verification.
+
+The bar measures bytes, files, conversations or records for the current operation. Each operation starts its own count. Remaining time is estimated for that operation using measured throughput. Elapsed time stays visible when the total is unknown, too few samples are available or updates stall. Keep ReHome open during any automatic rollback and wait for the import result before restarting Codex.
+
 ### Track export progress
 
 Timing starts after you choose where to save. Both manual and remaining-chat exports show the current operation, progress bar and elapsed time. The percentage tracks each operation separately, using counts of chats or attachment references during collection and bytes when writing.

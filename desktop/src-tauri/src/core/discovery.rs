@@ -1,5 +1,6 @@
 use crate::core::{
     error::{ErrorCode, RehomeError},
+    import_progress::{ImportReporter, ImportStage},
     models::{
         CodexInventory, ContentCounts, ConversationClassification, ConversationEntry,
         OptionalContentEntry, ProjectEntry, SourceOs,
@@ -75,18 +76,36 @@ pub fn discover_codex_with_context(
     override_home: Option<PathBuf>,
     context: &DiscoveryContext,
 ) -> Result<CodexInventory, RehomeError> {
-    discover_with_rollouts(override_home, context).map(|(inventory, _)| inventory)
+    discover_with_rollouts(override_home, context, &mut ImportReporter::default())
+        .map(|(inventory, _)| inventory)
+}
+
+pub(crate) fn discover_for_import(
+    progress: &mut ImportReporter<'_>,
+) -> Result<CodexInventory, RehomeError> {
+    progress.begin(ImportStage::Scanning, 0);
+    discover_with_rollouts(
+        None,
+        &DiscoveryContext::from_process_environment(),
+        progress,
+    )
+    .map(|(inventory, _)| inventory)
 }
 
 pub(super) fn discover_for_export(
     home: PathBuf,
 ) -> Result<(CodexInventory, super::segments::Catalog), RehomeError> {
-    discover_with_rollouts(Some(home), &DiscoveryContext::from_process_environment())
+    discover_with_rollouts(
+        Some(home),
+        &DiscoveryContext::from_process_environment(),
+        &mut ImportReporter::default(),
+    )
 }
 
 fn discover_with_rollouts(
     override_home: Option<PathBuf>,
     context: &DiscoveryContext,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<(CodexInventory, super::segments::Catalog), RehomeError> {
     let requested_codex_home = resolve_codex_home(override_home, context)?;
     let (codex_home, linked_home_resolved) = resolve_existing_codex_home(&requested_codex_home)?;
@@ -209,8 +228,8 @@ fn discover_with_rollouts(
         session_index_path.as_deref(),
         &projects,
         (&active_rollout_paths, &current_threads),
-        &mut warnings,
-        &mut unreadable_compressed_paths,
+        (&mut warnings, &mut unreadable_compressed_paths),
+        progress,
     );
 
     let plain_ids: HashSet<_> = conversations
@@ -439,16 +458,19 @@ fn discovered_conversations(
     session_index_path: Option<&Path>,
     projects: &[ProjectEntry],
     current_state: (&BTreeMap<Uuid, PathBuf>, &BTreeMap<Uuid, Value>),
-    warnings: &mut Vec<String>,
-    unreadable_compressed_paths: &mut Vec<PathBuf>,
+    (warnings, unreadable_compressed_paths): (&mut Vec<String>, &mut Vec<PathBuf>),
+    progress: &mut ImportReporter<'_>,
 ) -> (Vec<ConversationEntry>, super::segments::Catalog) {
     let (active_rollout_paths, current_threads) = current_state;
     let mut catalog = super::segments::Catalog::default();
     let index = read_session_index_entries(session_index_path, warnings);
     let mut conversations = Vec::new();
     let sources = super::rollout::ExportSources::new(codex_home, paths);
+    progress.begin(ImportStage::Scanning, paths.len() as u64);
     for path in paths {
-        let session = match read_discovered_rollout(path, &sources) {
+        let metadata = read_discovered_rollout(path, &sources);
+        progress.advance(1);
+        let session = match metadata {
             Ok(Some(session)) => session,
             Ok(None) => {
                 if is_compressed_rollout(path) {
