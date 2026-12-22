@@ -4,6 +4,7 @@ const APP_SOURCE: &str = include_str!("../src/lib.rs");
 const COMMANDS: &[&str] = &[
     "discover_codex",
     "create_package",
+    "remember_export_package",
     "inspect_package",
     "build_restore_plan",
     "apply_restore",

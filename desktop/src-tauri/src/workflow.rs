@@ -40,6 +40,9 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
+mod export_history;
+use export_history::ExportHistory;
+
 const GRANT_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,12 +61,20 @@ fn include_project_files_by_default() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
+pub struct DiscoveredInventory {
+    #[serde(flatten)]
+    pub inventory: CodexInventory,
+    pub export_history: ExportHistory,
+}
+
+#[derive(Debug, Serialize)]
 pub struct CreatedPackage {
     #[serde(flatten)]
     pub report: CreatePackageReport,
     pub archive_hash: String,
     pub reveal_id: Uuid,
+    pub export_history: ExportHistory,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -460,7 +471,7 @@ fn timed<T>(value: T) -> Timed<T> {
 #[tauri::command]
 pub async fn discover_codex(
     state: State<'_, WorkflowState>,
-) -> Result<CodexInventory, RehomeError> {
+) -> Result<DiscoveredInventory, RehomeError> {
     let state = state.inner().clone();
     run_blocking(ErrorCode::CodexNotFound, move || {
         let mut inventory = core_discover_codex(None)?;
@@ -468,7 +479,10 @@ pub async fn discover_codex(
             let canonical = canonical_existing_file(&image.source_path)?;
             image.reveal_id = Some(state.grant_reveal_path(canonical));
         }
-        Ok(inventory)
+        Ok(DiscoveredInventory {
+            export_history: export_history::read(&inventory).into(),
+            inventory,
+        })
     })
     .await
 }
@@ -494,7 +508,10 @@ pub async fn create_package(
             .file()
             .set_parent(&window)
             .set_title("保存 ReHome 包")
-            .set_file_name("handoff.rehome")
+            .set_file_name(format!(
+                "handoff-{}.rehome",
+                chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
+            ))
             .add_filter("ReHome 包", &["rehome"])
             .blocking_save_file()
         else {
@@ -522,11 +539,52 @@ pub async fn create_package(
         let preview = core_inspect_package(&report.package_path)?;
         let canonical = canonical_existing_file(&report.package_path)?;
         let reveal_id = state.grant_inspected_package(canonical, preview.archive_hash.clone())?;
+        // Only the validated contents count. A failed ledger write must not
+        // turn a usable package into an apparent export failure.
+        let export_history = export_history::record(&inventory, &preview).into();
         Ok(Some(CreatedPackage {
             report,
             archive_hash: preview.archive_hash,
             reveal_id,
+            export_history,
         }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remember_export_package(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<ExportHistory>, RehomeError> {
+    run_blocking(ErrorCode::PackageInvalid, move || {
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择本机已导出的迁移包，仅补录导出记录")
+            .add_filter("ReHome 包", &["rehome"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = canonical_existing_file(&selected_path(selected)?)?;
+        if !has_rehome_extension(&path) {
+            return Err(selection_failed(
+                ErrorCode::PackageInvalid,
+                "selected package must use the .rehome extension",
+            ));
+        }
+        let preview = core_inspect_package(&path)?;
+        if preview.manifest.conversations.is_empty() {
+            return Err(selection_failed(
+                ErrorCode::PackageInvalid,
+                "这个迁移包不含对话。",
+            ));
+        }
+        let inventory = core_discover_codex(None)?;
+        let ids = export_history::record(&inventory, &preview)?;
+        Ok(Some(ExportHistory::from(Ok(ids))))
     })
     .await
 }

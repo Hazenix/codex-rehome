@@ -90,7 +90,13 @@ export interface OptionalContentEntry {
   reveal_id: string | null;
 }
 
+export interface ExportHistory {
+  ids: string[];
+  error: string | null;
+}
+
 export interface CodexInventory {
+  export_history?: ExportHistory;
   codex_home: string;
   source_os: SourceOs;
   source_arch: string;
@@ -122,6 +128,7 @@ export interface CreatePackageRequest {
 }
 
 export interface CreatePackageReport {
+  export_history?: ExportHistory;
   package_path: string;
   package_id: string;
   bytes_written: number;

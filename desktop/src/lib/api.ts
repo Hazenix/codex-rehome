@@ -5,6 +5,7 @@ import type {
   ConfigurationDifference,
   CreatePackageReport,
   CreatePackageRequest,
+  ExportHistory,
   FileConflictResolution,
   PackagePreview,
   RegistrationStatus,
@@ -43,6 +44,10 @@ export function createPackage(selection: CreatePackageRequest): Promise<CreatePa
 
 export function inspectPackage(): Promise<PackagePreview | null> {
   return invoke("inspect_package");
+}
+
+export function rememberExportPackage(): Promise<ExportHistory | null> {
+  return invoke("remember_export_package");
 }
 
 export async function selectRestoreDestinations(

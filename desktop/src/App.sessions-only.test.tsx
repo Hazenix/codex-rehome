@@ -25,7 +25,7 @@ beforeEach(() => {
 it("exports only conversations while retaining project identity and hiding optional files", async () => {
   const user = userEvent.setup();
   render(<I18nProvider><SendPage headingRef={headingRef} inventory={inventory}
-    onOperationStart={noop} onOperationEnd={noop} onHome={noop} /></I18nProvider>);
+    onInventoryChange={noop} onOperationStart={noop} onOperationEnd={noop} onHome={noop} /></I18nProvider>);
   await user.click(screen.getByRole("checkbox", { name: /只迁移会话/ }));
   expect(screen.queryByText("迁移你希望在新电脑继续使用的能力")).not.toBeInTheDocument();
   await user.click(screen.getByRole("checkbox", { name: "选择项目 rehome-app" }));

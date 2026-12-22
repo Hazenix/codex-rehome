@@ -236,6 +236,7 @@ function AppContent() {
             <SendPage
               headingRef={sendRef}
               inventory={inventory}
+              onInventoryChange={setInventory}
               defaultSessionsOnly={sessionBuild}
               {...workflowProps}
               onHome={() => navigate("home")}
@@ -347,7 +348,7 @@ function AppContent() {
         aria-label={t("版本与更新")}
         ref={setUpdateFooter}
       >
-        {sessionBuild && <span className="version-shortcut">v{version} · {t("会话迁移版")} R3</span>}
+        {sessionBuild && <span className="version-shortcut">v{version} · {t("会话迁移版")} R4</span>}
       </footer>
     </div>
   );

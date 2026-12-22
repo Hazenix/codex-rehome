@@ -22,7 +22,17 @@ Choose **Conversations only** on export and select the chats to carry. The resul
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Use the desktop build from this branch. The **Conversation migration edition R3** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+Use the desktop build from this branch. The **Conversation migration edition R4** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+
+### Export in batches
+
+1. Select any subset for the first export. For packages created with older versions such as R3, click **Record a previous export** for each local `.rehome` file. ReHome verifies the package and records matching chat IDs without importing chats.
+2. In **Conversations only**, click **Export remaining chats** and choose a save location. If ReHome has stayed open, use **Export another batch** or **Rescan** to discover new chats. The shortcut includes all readable remaining chats across projects, including archived, unassigned and subagent chats, regardless of search or selection. ReHome asks for confirmation if a fork requires a previously exported source.
+3. Keep each package and import them in order. If earlier packages were only rehearsals or have been lost, manually re-export the relevant chats or select all. Export history does not track imports on the destination.
+
+The local `export-history.sqlite3` file in ReHome's app data stores completed chat IDs per Codex installation and profile directory. It contains no message text. Failed and cancelled exports leave the record unchanged. Manually re-export previous chats for later messages, renames or changes to archive status.
+
+### Before export
 
 For conversations-only exports, ReHome checks the profile before the save dialog and again before packaging. If you see `codex_running`, leave ReHome open and save your work. On macOS, press ⌘Q to quit Codex or ChatGPT if using this profile. Close related terminal sessions and editor extensions, then click **Check again and export**. Closing a window can leave background processes running. If the check itself fails, ReHome shows the underlying error.
 

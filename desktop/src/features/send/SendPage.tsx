@@ -23,7 +23,7 @@ import {
 
 import StepBar from "../../components/StepBar";
 import SelectionCheckbox from "../../components/SelectionCheckbox";
-import { createPackage, openPath } from "../../lib/api";
+import { createPackage, discoverCodex, openPath, rememberExportPackage } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import SupportPanel from "../support/SupportPanel";
 import {
@@ -39,6 +39,7 @@ interface SendPageProps {
   defaultSessionsOnly?: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
   inventory: CodexInventory | null;
+  onInventoryChange: (inventory: CodexInventory) => void;
   onOperationStart: () => void;
   onOperationEnd: () => void;
   onHome: () => void;
@@ -54,10 +55,32 @@ function isSubagent(conversation: ConversationEntry) {
   return Boolean(conversation.classification && !conversation.classification.fork_only);
 }
 
+function sourceDependencies(inventory: CodexInventory | null, conversations: Set<string>) {
+  const byId = new Map(inventory?.conversations.map((item) => [item.task_id, item]));
+  const required = new Set<string>();
+  const checked = new Set<string>();
+  let cycle = false;
+  for (const selected of conversations) {
+    const path = new Set<string>();
+    let id: string | null | undefined = selected;
+    while (id) {
+      if (path.has(id)) { cycle = true; break; }
+      if (checked.has(id)) break;
+      path.add(id);
+      checked.add(id);
+      const source: string | null | undefined = byId.get(id)?.classification?.required_source_id;
+      if (source && !conversations.has(source)) required.add(source);
+      id = source;
+    }
+  }
+  return { cycle, missing: [...required].map((id) => ({ id, item: byId.get(id) })) };
+}
+
 export default function SendPage({
   defaultSessionsOnly = false,
   headingRef,
   inventory,
+  onInventoryChange,
   onOperationStart,
   onOperationEnd,
   onHome,
@@ -74,6 +97,9 @@ export default function SendPage({
   const [images, setImages] = useState<Set<string>>(new Set());
   const [report, setReport] = useState<CreatePackageReport | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lookup, setLookup] = useState<"scan" | "record" | null>(null);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [recorded, setRecorded] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [profileIssue, setProfileIssue] = useState<string | null>(null);
   const [supportId, setSupportId] = useState<string | null>(null);
@@ -109,26 +135,15 @@ export default function SendPage({
   const unsupportedCount =
     inventory?.unsupported_conversation_paths?.length ??
     inventory?.conversations.filter((item) => isUnsupportedConversation(item)).length ?? 0;
-  const dependencies = useMemo(() => {
-    const byId = new Map(inventory?.conversations.map((item) => [item.task_id, item]));
-    const required = new Set<string>();
-    const checked = new Set<string>();
-    let cycle = false;
-    for (const selected of conversations) {
-      const path = new Set<string>();
-      let id: string | null | undefined = selected;
-      while (id) {
-        if (path.has(id)) { cycle = true; break; }
-        if (checked.has(id)) break;
-        path.add(id);
-        checked.add(id);
-        const source: string | null | undefined = byId.get(id)?.classification?.required_source_id;
-        if (source && !conversations.has(source)) required.add(source);
-        id = source;
-      }
-    }
-    return { cycle, missing: [...required].map((id) => ({ id, item: byId.get(id) })) };
-  }, [inventory, conversations]);
+  const dependencies = useMemo(
+    () => sourceDependencies(inventory, conversations),
+    [inventory, conversations],
+  );
+  const history = inventory?.export_history;
+  const pending = useMemo(() => {
+    const exported = new Set(history?.ids);
+    return new Set(exportableConversations.map((item) => item.task_id).filter((id) => !exported.has(id)));
+  }, [history, exportableConversations]);
   const hasSelectableContent = Boolean(
     inventory &&
       exportableConversations.length + (includeProjectFiles ?
@@ -242,23 +257,88 @@ export default function SendPage({
     setStep("selection");
   }
 
-  async function handleCreate() {
-    if (!inventory || !canCreate) return;
+  function startNextBatch() {
+    setReport(null);
+    setStep("selection");
+    setError(null);
+    setSupportId(null);
+    setLookupError(null);
+    setRecorded(null);
+    setProjects(new Set());
+    setConversations(new Set());
+    setSkills(new Set());
+    setPlugins(new Set());
+    setImages(new Set());
+    setSearch("");
+    setIncludeProjectFiles(false);
+  }
+
+  async function updateHistory(action: "scan" | "record") {
+    if (!inventory || busy || lookup) return;
+    setLookup(action);
+    setLookupError(null);
+    setRecorded(null);
+    onOperationStart();
+    try {
+      if (action === "record") {
+        const updated = await rememberExportPackage();
+        if (updated) {
+          const known = new Set(history?.ids);
+          setRecorded(updated.ids.filter((id) => !known.has(id)).length);
+          onInventoryChange({ ...inventory, export_history: updated });
+        }
+      } else {
+        const fresh = await discoverCodex();
+        if (report) startNextBatch();
+        else {
+          const available = new Set(fresh.conversations
+            .filter((item) => !isUnsupportedConversation(item, fresh.unsupported_conversation_paths))
+            .map((item) => item.task_id));
+          setConversations(new Set([...conversations].filter((id) => available.has(id))));
+        }
+        onInventoryChange(fresh);
+      }
+    } catch (caught) {
+      if (report) setError(errorMessage(caught));
+      else setLookupError(errorMessage(caught));
+    } finally {
+      setLookup(null);
+      onOperationEnd();
+    }
+  }
+
+  async function handleCreate(onlyPending = false) {
+    if (!inventory || busy || lookup) return;
+    if (onlyPending) {
+      if (includeProjectFiles || history?.error || !history?.ids.length || !pending.size) return;
+      setConversations(pending);
+      setSearch("");
+      setStep("review");
+    } else if (!canCreate) return;
     setError(null);
     setProfileIssue(null);
     setSupportId(null);
+    // Check the requested batch directly. React still has the previous
+    // checkboxes during this click, and a fork may need an exported source.
+    if (onlyPending) {
+      const required = sourceDependencies(inventory, pending);
+      if (required.cycle || required.missing.length > 0) return;
+    }
     setBusy(true);
     onOperationStart();
     try {
       const created = await createPackage({
         ...(!includeProjectFiles ? { include_project_files: false } : {}),
         project_ids: includeProjectFiles ? [...projects] : [],
-        conversation_ids: [...conversations],
+        conversation_ids: [...(onlyPending ? pending : conversations)],
         skill_ids: [...skills],
         plugin_ids: [...plugins],
         generated_image_ids: [...images],
       });
       if (created) {
+        if (created.export_history) {
+          onInventoryChange({ ...inventory, export_history: created.export_history });
+        }
         setReport(created);
       }
     } catch (caught) {
@@ -343,6 +423,15 @@ export default function SendPage({
       skills: skills.size,
     },
   );
+  if (lookup)
+    return (
+      <div className="page processing-page" aria-busy="true">
+        <LoaderCircle className="processing-icon spin" aria-hidden="true" />
+        <h1 ref={headingRef} tabIndex={-1}>
+          {t(lookup === "record" ? "正在校验旧迁移包" : "正在重新扫描会话")}
+        </h1>
+      </div>
+    );
   if (busy)
     return (
       <div className="page processing-page" aria-busy="true">
@@ -391,6 +480,16 @@ export default function SendPage({
         <p className="privacy-note">
           {t("请保留迁移包，直到新电脑的旧对话确认能用。")}
         </p>
+        {report.export_history?.error && (
+          <p className="inline-state status-warning" role="alert">
+            {t("迁移包已创建，但导出记录未更新。请保留此包，稍后用它补录。")} {report.export_history.error}
+          </p>
+        )}
+        {!includeProjectFiles && history && !history.error && (
+          <p className="privacy-note">
+            {t("本次扫描还有 {count} 个可导出对话未导出。请保留各批迁移包，在新电脑依次导入。", { count: pending.size })}
+          </p>
+        )}
         {!includeProjectFiles && (
           <p className="privacy-note">{t("迁移包未加密。如需云端中转，请先在本机加密。")}</p>
         )}
@@ -405,9 +504,14 @@ export default function SendPage({
           </p>
         )}
         <footer className="action-footer">
-          <button className="secondary-button" onClick={onHome}>
+          <button className="secondary-button" onClick={() => { startNextBatch(); onHome(); }}>
             {t("回首页")}
           </button>
+          {!includeProjectFiles && (
+            <button className="secondary-button" onClick={() => void updateHistory("scan")}>
+              {t("继续导出")}
+            </button>
+          )}
           <button className="command-button" onClick={() => void reveal()}>
             <FolderOpen aria-hidden="true" />
             {t("在文件夹中显示")}
@@ -470,6 +574,39 @@ export default function SendPage({
             }} />
             <span><strong>{t("只迁移会话")}</strong><small>{t("保留项目归属；在目标电脑选择已有项目目录，不复制项目文件、Skills 或插件。")}</small></span>
           </label>
+          {!includeProjectFiles && inventory && (
+            <section className="batch-export" aria-label={t("分批导出")}>
+              <div className="batch-actions">
+                {history?.error ? (
+                  <strong role="alert">{t("暂时无法补导，仍可手动导出。")} {history.error}</strong>
+                ) : history?.ids.length ? (
+                  pending.size ? (
+                    <button className="secondary-button" onClick={() => void handleCreate(true)}>
+                      <PackagePlus aria-hidden="true" />
+                      {t("一键补导未导出对话（{count}）", { count: pending.size })}
+                    </button>
+                  ) : (
+                    <strong role="status">{t("当前可导出的对话都已导出")}</strong>
+                  )
+                ) : (
+                  <strong>{t("首次导出后可一键补导")}</strong>
+                )}
+                {!history?.error && (
+                  <button className="icon-text-button" onClick={() => void updateHistory("record")}>
+                    {t("用旧迁移包补录")}
+                  </button>
+                )}
+                <button className="icon-text-button" onClick={() => void updateHistory("scan")}>
+                  {t("重新扫描")}
+                </button>
+              </div>
+              <small>{t(history?.ids.length
+                ? "补导包含所有项目及未归属、已归档的未导出对话，不受搜索和勾选影响。已导出对话的续聊、改名或归档变化请手动重导。"
+                : "可选择本机以前导出的 .rehome 文件补录记录，不会导入聊天。")}</small>
+              {recorded !== null && <small role="status">{t("已补录 {count} 条新记录。", { count: recorded })}</small>}
+              {lookupError && <p role="alert" className="status-error">{lookupError}</p>}
+            </section>
+          )}
           <div className="selection-toolbar">
             <label className="search-field">
               <input

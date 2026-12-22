@@ -24,6 +24,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             workflow::discover_codex,
             workflow::create_package,
+            workflow::remember_export_package,
             workflow::inspect_package,
             workflow::build_restore_plan,
             workflow::apply_restore,
