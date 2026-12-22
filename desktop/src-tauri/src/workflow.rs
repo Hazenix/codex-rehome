@@ -1,7 +1,10 @@
 use crate::core::{
     backup::managed_backup_root,
     bridge::register_project_with_detected_cli,
-    discovery::{discover_codex as core_discover_codex, resolve_codex_home, DiscoveryContext},
+    discovery::{
+        discover_codex as core_discover_codex, resolve_codex_home, resolve_existing_codex_home,
+        DiscoveryContext,
+    },
     error::{ErrorCode, RehomeError},
     export_progress::{ExportProgress, ExportStage, Reporter},
     models::{
@@ -160,6 +163,8 @@ pub struct WorkflowState {
 #[derive(Default)]
 struct WorkflowGrants {
     packages: HashMap<Uuid, Timed<PackageGrant>>,
+    // Only the current import needs its manifest. Never retain staged session files here.
+    selected_import: Option<(Uuid, Arc<PackagePreview>)>,
     reveal_paths: HashMap<Uuid, Timed<PathBuf>>,
     restore_locations: HashMap<Uuid, Timed<RestoreLocationGrant>>,
     plans: HashMap<Uuid, Timed<RestorePlanGrant>>,
@@ -280,17 +285,28 @@ impl WorkflowState {
         Ok(id)
     }
 
-    pub(crate) fn resolve_package(&self, id: Uuid) -> Result<PathBuf, RehomeError> {
-        let mut grants = self.grants();
-        grants.prune();
-        let grant = grants.packages.get(&id).ok_or_else(|| {
-            selection_failed(
-                ErrorCode::PackageInvalid,
-                "package selection expired or was not found",
-            )
-        })?;
-        validate_package_file_identity(&grant.value)?;
-        Ok(grant.value.path.clone())
+    fn select_import(&self, preview: &PackagePreview) -> Result<Uuid, RehomeError> {
+        let id = self
+            .grant_inspected_package(preview.package_path.clone(), preview.archive_hash.clone())?;
+        self.grants().selected_import = Some((id, Arc::new(preview.clone())));
+        Ok(id)
+    }
+
+    pub(crate) fn resolve_package(&self, id: Uuid) -> Result<Arc<PackagePreview>, RehomeError> {
+        let preview = self
+            .grants()
+            .selected_import
+            .as_ref()
+            .filter(|(selected, _)| *selected == id)
+            .map(|(_, preview)| Arc::clone(preview))
+            .ok_or_else(|| {
+                selection_failed(
+                    ErrorCode::PackageInvalid,
+                    "package selection expired or was not found",
+                )
+            })?;
+        self.validate_package_grant(id, &preview.archive_hash)?;
+        Ok(preview)
     }
 
     pub(crate) fn validate_package_grant(
@@ -451,6 +467,13 @@ impl WorkflowGrants {
     fn prune(&mut self) {
         let now = Instant::now();
         self.packages.retain(|_, grant| grant.expires_at > now);
+        if self
+            .selected_import
+            .as_ref()
+            .is_some_and(|(id, _)| !self.packages.contains_key(id))
+        {
+            self.selected_import = None;
+        }
         self.reveal_paths.retain(|_, grant| grant.expires_at > now);
         self.restore_locations
             .retain(|_, grant| grant.expires_at > now);
@@ -620,7 +643,7 @@ pub async fn inspect_package(
         }
         let preview = core_inspect_package(&path)?;
         support::capture_package(snapshot, &preview);
-        let selection_id = state.grant_inspected_package(path, preview.archive_hash.clone())?;
+        let selection_id = state.select_import(&preview)?;
         Ok(Some(InspectedPackage {
             selection_id,
             preview,
@@ -646,12 +669,14 @@ pub async fn build_restore_plan(
                 reuse_saved_mappings,
             } => {
                 snapshot.stage = Stage::Destinations;
-                let package_path = state.resolve_package(package_selection_id)?;
-                let package = core_inspect_package(&package_path)?;
+                // Path selection needs only verified project metadata, not a second full
+                // archive scan or an inventory of every local conversation.
+                let package = state.resolve_package(package_selection_id)?;
                 support::capture_package(snapshot, &package);
-                state.validate_package_grant(package_selection_id, &package.archive_hash)?;
-                let inventory = core_discover_codex(None)?;
-                snapshot.codex_home = Some(inventory.codex_home.clone());
+                let requested =
+                    resolve_codex_home(None, &DiscoveryContext::from_process_environment())?;
+                let (codex_home, _) = resolve_existing_codex_home(&requested)?;
+                snapshot.codex_home = Some(codex_home.clone());
                 let session_only = package.manifest.mode == PackageMode::SessionsOnly;
                 let backup_root = managed_backup_root()?;
                 let project_destinations = if session_only {
@@ -665,7 +690,7 @@ pub async fn build_restore_plan(
                                 package.manifest.source_device_id,
                                 package.manifest.package_id,
                             ),
-                            &inventory.codex_home,
+                            &codex_home,
                             &backup_root,
                             reuse_saved_mappings,
                             |project, previous| {
@@ -686,7 +711,7 @@ pub async fn build_restore_plan(
                     HashMap::new()
                 };
                 let projects_root = if session_only || package.manifest.projects.is_empty() {
-                    default_unused_projects_root(&inventory.codex_home)?
+                    default_unused_projects_root(&codex_home)?
                 } else {
                     let Some(projects) = app
                         .dialog()
@@ -708,7 +733,7 @@ pub async fn build_restore_plan(
                 );
                 Ok(Some(BuildRestorePlanResponse::Destinations {
                     selection_id,
-                    target_codex_home: inventory.codex_home,
+                    target_codex_home: codex_home,
                     projects_root,
                     backup_root,
                     project_destinations,
@@ -720,7 +745,9 @@ pub async fn build_restore_plan(
                 conflict_resolution,
                 copy_conflicting_conversations,
             } => {
-                let package_path = state.resolve_package(package_selection_id)?;
+                // The planner independently verifies the archive against this exact preview.
+                // Resolve both grants before starting work that may take longer than their TTL.
+                let package = state.resolve_package(package_selection_id)?;
                 let RestoreLocationGrant {
                     projects_root,
                     backup_root,
@@ -728,9 +755,7 @@ pub async fn build_restore_plan(
                     ..
                 } = state
                     .resolve_restore_locations(package_selection_id, destination_selection_id)?;
-                let package = core_inspect_package(&package_path)?;
                 support::capture_package(snapshot, &package);
-                state.validate_package_grant(package_selection_id, &package.archive_hash)?;
                 let inventory = core_discover_codex(None)?;
                 snapshot.codex_home = Some(inventory.codex_home.clone());
                 let configuration_differences =
@@ -1572,8 +1597,14 @@ fn package_file_identity(path: &Path) -> Result<String, RehomeError> {
         ));
     }
     Ok(format!(
-        "{}:{:08x}{:08x}",
-        information.dwVolumeSerialNumber, information.nFileIndexHigh, information.nFileIndexLow
+        "{}:{:08x}{:08x}:{}:{}:{}:{}",
+        information.dwVolumeSerialNumber,
+        information.nFileIndexHigh,
+        information.nFileIndexLow,
+        information.nFileSizeHigh,
+        information.nFileSizeLow,
+        information.ftLastWriteTime.dwHighDateTime,
+        information.ftLastWriteTime.dwLowDateTime
     ))
 }
 
@@ -1593,7 +1624,14 @@ fn package_file_identity(path: &Path) -> Result<String, RehomeError> {
             format!("could not inspect selected package identity: {error}"),
         )
     })?;
-    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+    Ok(format!(
+        "{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    ))
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -2132,6 +2170,53 @@ mod grant_tests {
         let remaining = preview(source).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[&projects[1].project_id], root.join("two"));
+    }
+
+    #[test]
+    fn selected_preview_survives_in_flight_work_but_expired_requests_fail(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let home = root.join(".codex");
+        let id = Uuid::new_v4();
+        fs::create_dir_all(home.join("sessions"))?;
+        fs::write(
+            home.join("sessions").join(format!("rollout-{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id}})
+            ),
+        )?;
+        let path = root.join("example.rehome");
+        crate::core::package::create_package_with_project_references(
+            CreatePackageRequest {
+                codex_home: home,
+                project_paths: vec![],
+                conversation_ids: vec![id],
+                output_path: path.clone(),
+                source_device_id: Uuid::nil(),
+                skill_paths: vec![],
+                plugin_paths: vec![],
+                generated_image_paths: vec![],
+            },
+            &[],
+        )?;
+        let state = WorkflowState::default();
+        let preview = core_inspect_package(&path)?;
+        let id = state.select_import(&preview)?;
+        let selected = state.resolve_package(id)?;
+        assert!(Arc::ptr_eq(&selected, &state.resolve_package(id)?));
+
+        // Simulate a long-running request without sleeping for the grant lifetime.
+        state.grants().packages.get_mut(&id).unwrap().expires_at = Instant::now();
+        assert!(state.resolve_package(id).is_err());
+        assert_eq!(*selected, preview);
+        assert!(state.grants().selected_import.is_none());
+
+        let next = state.select_import(&preview)?;
+        fs::write(&path, b"changed in place")?;
+        assert!(state.resolve_package(next).is_err());
+        Ok(())
     }
 
     #[test]

@@ -170,6 +170,8 @@ const english: Record<string, string> = {
   查看记录详情: "Show record details",
   查看迁移记录: "View migration history",
   "正在处理，请稍候…": "Working, please wait…",
+  "正在校验迁移包，大文件需要几分钟…": "Checking the package. Large files can take several minutes…",
+  "正在检查会话并生成导入计划…": "Checking conversations and preparing the import plan…",
   正在恢复你的工作: "Restoring your work",
   "正在执行导入。这里不会显示未经确认的进度。":
     "Import is running. No estimated progress is shown.",

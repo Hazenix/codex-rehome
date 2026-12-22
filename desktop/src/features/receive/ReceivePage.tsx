@@ -96,6 +96,18 @@ export default function ReceivePage({
   >({});
   const requestGeneration = useRef(0);
 
+  // Saved mappings are optional. A manual selection supersedes a late lookup.
+  async function loadSavedMappings(selectionId: string, generation: number) {
+    try {
+      const saved = await selectRestoreDestinations(selectionId, true);
+      if (generation === requestGeneration.current) setLocations(saved);
+    } catch (caught) {
+      if (generation !== requestGeneration.current) return;
+      setSupportId(supportIdFromError(caught));
+      setError(errorMessage(caught));
+    }
+  }
+
   async function choosePackage() {
     if (phase !== "idle") return;
     const generation = ++requestGeneration.current;
@@ -110,6 +122,7 @@ export default function ReceivePage({
         setPreview(inspected);
         setStep("package");
         clearRestoreSelection();
+        setLocations(null);
         if (inspected.manifest.counts.projects === 0) {
           const selected = await selectRestoreDestinations(
             inspected.selection_id,
@@ -117,11 +130,7 @@ export default function ReceivePage({
           if (generation !== requestGeneration.current) return;
           setLocations(selected);
         } else if (inspected.manifest.mode === "sessions_only") {
-          const selected = await selectRestoreDestinations(inspected.selection_id, true);
-          if (generation !== requestGeneration.current) return;
-          setLocations(selected);
-        } else {
-          setLocations(null);
+          void loadSavedMappings(inspected.selection_id, generation);
         }
       }
     } catch (caught) {
@@ -468,7 +477,7 @@ export default function ReceivePage({
       )}
       {step === "location" && (
         <section
-          className="workflow-section"
+          className="workflow-section restore-destinations"
           aria-labelledby="receive-target-title"
         >
           <h2 className="list-heading" id="receive-target-title">
@@ -865,7 +874,8 @@ export default function ReceivePage({
       {phase !== "idle" && (
         <p role="status" className="inline-state">
           <LoaderCircle className="spin" aria-hidden="true" />
-          {t("正在处理，请稍候…")}
+          {t(phase === "inspecting" ? "正在校验迁移包，大文件需要几分钟…" :
+            phase === "planning" ? "正在检查会话并生成导入计划…" : "正在处理，请稍候…")}
         </p>
       )}
       {error && (

@@ -309,7 +309,7 @@ fn discover_with_rollouts(
     ))
 }
 
-fn resolve_existing_codex_home(path: &Path) -> Result<(PathBuf, bool), RehomeError> {
+pub(crate) fn resolve_existing_codex_home(path: &Path) -> Result<(PathBuf, bool), RehomeError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| codex_home_not_found())?;
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         return Ok((path.to_path_buf(), false));

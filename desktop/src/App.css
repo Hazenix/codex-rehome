@@ -491,6 +491,14 @@ summary:hover {
 .workflow-section .action-footer {
   margin-bottom: -22px;
 }
+/* A sticky preview bar can cover the project picker on short windows. */
+.restore-destinations .action-footer {
+  position: static;
+}
+.restore-destinations .summary-row small {
+  display: block;
+  margin-top: 4px;
+}
 .list-heading {
   color: var(--muted);
   font-size: 13px;
@@ -1604,6 +1612,13 @@ td code {
   }
 }
 @media (max-height: 580px) {
+  .restore-destinations {
+    padding-top: 12px;
+  }
+  .restore-destinations .form-row {
+    min-height: 64px;
+    padding: 10px 0;
+  }
   .app-shell {
     --app-header-height: 60px;
   }

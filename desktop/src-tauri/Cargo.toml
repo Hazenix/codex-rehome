@@ -33,6 +33,10 @@ walkdir = "2"
 zip = { version = "4.6", default-features = false }
 zstd = { version = "0.14.2", default-features = false, features = ["vendored"] }
 
+# RustCrypto 0.10 gates Apple Silicon SHA-256 instructions behind this feature.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

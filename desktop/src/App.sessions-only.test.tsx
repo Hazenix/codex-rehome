@@ -95,3 +95,55 @@ it("requires a folder for new projects while showing saved mappings", async () =
   expect(screen.getByText("/example/added")).toBeVisible();
   expect(screen.getByRole("button", { name: "预览导入内容" })).toBeEnabled();
 });
+
+it("lets the user map projects while the saved-folder lookup is still pending", async () => {
+  const user = userEvent.setup();
+  const project = inventory.projects[0];
+  api.inspectPackage.mockResolvedValue({
+    ...preview,
+    manifest: { ...preview.manifest, mode: "sessions_only", projects: [project] },
+  });
+  let finishLookup!: (value: null) => void;
+  const lookup = new Promise<null>((resolve) => { finishLookup = resolve; });
+  api.selectRestoreDestinations.mockReturnValueOnce(lookup).mockResolvedValueOnce({
+    selection_id: "manual",
+    project_destinations: { [project.project_id]: "/example/manual" },
+  });
+  render(<I18nProvider><ReceivePage headingRef={headingRef} inventory={inventory}
+    rollbackResult={null} onOperationStart={noop} onOperationEnd={noop}
+    onHome={noop} onHistory={noop} /></I18nProvider>);
+
+  await user.click(screen.getByRole("button", { name: "选择迁移包" }));
+  const next = screen.getByRole("button", { name: "继续" });
+  expect(next).toBeEnabled();
+  await user.click(next);
+  await user.click(screen.getByRole("button", { name: "选择已有项目目录" }));
+  finishLookup(null);
+  expect(await screen.findByText("/example/manual")).toBeVisible();
+  expect(screen.getByRole("button", { name: "预览导入内容" })).toBeEnabled();
+  expect(api.inspectPackage).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the verified package available if automatic mapping fails", async () => {
+  const user = userEvent.setup();
+  const project = inventory.projects[0];
+  api.inspectPackage.mockResolvedValue({
+    ...preview,
+    manifest: { ...preview.manifest, mode: "sessions_only", projects: [project] },
+  });
+  api.selectRestoreDestinations
+    .mockRejectedValueOnce(new Error("mapping unavailable"))
+    .mockResolvedValueOnce({
+      selection_id: "manual",
+      project_destinations: { [project.project_id]: "/example/retry" },
+    });
+  render(<I18nProvider><ReceivePage headingRef={headingRef} inventory={inventory}
+    rollbackResult={null} onOperationStart={noop} onOperationEnd={noop}
+    onHome={noop} onHistory={noop} /></I18nProvider>);
+  await user.click(screen.getByRole("button", { name: "选择迁移包" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "继续" }));
+  await user.click(screen.getByRole("button", { name: "选择已有项目目录" }));
+  expect(await screen.findByText("/example/retry")).toBeVisible();
+  expect(api.inspectPackage).toHaveBeenCalledTimes(1);
+});
