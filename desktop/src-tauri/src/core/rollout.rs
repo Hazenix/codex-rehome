@@ -13,12 +13,14 @@ use uuid::Uuid;
 /// Codex can compress a rollout between discovery and copying. Only trust a
 /// newly published sibling. A sibling present at discovery may be stale.
 pub(super) struct ExportSources<'a> {
+    home: &'a Path,
     discovered: HashSet<&'a Path>,
 }
 
 impl<'a> ExportSources<'a> {
-    pub fn new(paths: &'a [PathBuf]) -> Self {
+    pub fn new(home: &'a Path, paths: &'a [PathBuf]) -> Self {
         Self {
+            home,
             discovered: paths.iter().map(PathBuf::as_path).collect(),
         }
     }
@@ -65,9 +67,20 @@ impl<'a> ExportSources<'a> {
         }
         let info =
             fs::symlink_metadata(&sibling).map_err(|_| unavailable("no readable replacement"))?;
+        // Canonicalize both sides from the same home. Windows canonical paths
+        // may include a verbatim drive prefix absent from the configured path.
+        let expected = self
+            .home
+            .canonicalize()
+            .map_err(|_| unavailable("missing Codex home"))?
+            .join(
+                sibling
+                    .strip_prefix(self.home)
+                    .map_err(|_| unavailable("outside Codex home"))?,
+            );
         if !info.is_file()
             || info.file_type().is_symlink()
-            || sibling.canonicalize().ok().as_deref() != Some(sibling.as_path())
+            || sibling.canonicalize().ok() != Some(expected)
         {
             return Err(unavailable("unsafe replacement path"));
         }

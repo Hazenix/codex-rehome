@@ -134,7 +134,7 @@ fn create_package_with_overwrite(
     validate_output_path(&request.output_path, replace_existing)?;
     let (inventory, rollouts) = discover_for_export(request.codex_home.clone())?;
     let requested_ids: HashSet<_> = request.conversation_ids.iter().copied().collect();
-    let sources = ExportSources::new(&inventory.conversation_paths);
+    let sources = ExportSources::new(&inventory.codex_home, &inventory.conversation_paths);
     let selected_archives: BTreeMap<_, _> = inventory
         .conversations
         .iter()
@@ -1199,6 +1199,17 @@ fn select_conversation_rollout(
     codex_home: &Path,
 ) -> Result<(PathBuf, Value), RehomeError> {
     if candidates.len() == 1 {
+        // Never resurrect the original, pre-revert rollout if the active
+        // replacement disappeared before discovery could read its header.
+        if let Some(path) = active_rollout_paths.and_then(|paths| paths.get(&task_id)) {
+            if let Some((owner, segment)) = super::rollout::native_segment(path) {
+                if owner == task_id
+                    && super::rollout::native_segment(&candidates[0].0) != Some((owner, segment))
+                {
+                    return Err(package_invalid(format!("Codex rollout unavailable for conversation {task_id} (active segment missing)")));
+                }
+            }
+        }
         return Ok(candidates.pop().expect("single rollout candidate"));
     }
 

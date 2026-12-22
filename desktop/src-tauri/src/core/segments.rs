@@ -5,12 +5,12 @@
 use super::{
     error::{ErrorCode, RehomeError},
     export_progress::{ExportStage, Reporter},
-    history_export::requires_projection,
+    history_export::{requires_projection, SettingsTail},
     lineage,
     models::ConversationEntry,
     rollout,
     session::{metadata_uuid, SessionMetadata},
-    session_stream::{prefix_offset, visit_jsonl},
+    session_stream::{prefix_offset, visit_jsonl_at},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -253,6 +253,7 @@ struct Piece {
 /// Byte offsets are recalculated from the final JSONL by history_import.
 #[derive(Debug)]
 pub(super) struct Span {
+    pub settings: SettingsTail,
     pub id: Uuid,
     pub first: u64,
     pub end: u64,
@@ -487,6 +488,7 @@ fn append_visible_records(
     let mut input = rollout::open(&node.path).map_err(invalid)?.take(bound);
     let mut ordinal = node.start();
     let mut span = Span {
+        settings: SettingsTail::default(),
         id: node.id,
         first: ordinal
             .checked_add(1)
@@ -499,11 +501,12 @@ fn append_visible_records(
         needs_turns: false,
         needs_realtime: false,
     };
-    visit_jsonl(&mut input, |_, record| {
+    visit_jsonl_at(&mut input, |offset, _, record| {
         if record["ordinal"].as_u64() != Some(ordinal) {
             return Err(invalid("non-contiguous segment ordinals"));
         }
         let current = ordinal;
+        span.settings.observe(offset, record, node.owner);
         ordinal = ordinal
             .checked_add(1)
             .ok_or_else(|| invalid("ordinal overflow"))?;
@@ -523,7 +526,16 @@ fn append_visible_records(
         if current < span.first {
             return Ok(());
         }
-        if record["type"] == "session_meta" {
+        if record["type"] == "session_meta"
+            && !(current == 1
+                && node.start() == 0
+                && node.base.is_none()
+                && node.cutoff.is_none()
+                && record["payload"]["history_mode"] == "paginated"
+                && node.fork.is_some_and(|parent| {
+                    metadata_uuid(&record["payload"], &["id"]) == Some(parent)
+                }))
+        {
             return Err(invalid("unexpected additional session header"));
         }
         if requires_projection(record) {

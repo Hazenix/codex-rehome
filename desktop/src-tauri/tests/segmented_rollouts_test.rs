@@ -64,6 +64,17 @@ fn request(f: &SyntheticCodexFixture, ids: &[&str]) -> CreatePackageRequest {
 }
 
 #[test]
+fn missing_active_segment_does_not_revive_the_reverted_original() -> Result<()> {
+    let f = synthetic_codex_fixture()?;
+    fs::write(&f.session_path, segment(THREAD_ID, None, "reverted"))?;
+    activate(&f, SECOND)?;
+    let error = create_package(request(&f, &[THREAD_ID])).unwrap_err();
+    assert!(error.message.contains("active segment missing"));
+    assert!(!f.root.join("history.rehome").exists());
+    Ok(())
+}
+
+#[test]
 fn selection_resolves_physical_ids_without_reviving_reverted_messages() -> Result<()> {
     let f = synthetic_codex_fixture()?;
     let first = segment(THREAD_ID, None, "before");

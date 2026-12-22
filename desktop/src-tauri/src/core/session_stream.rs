@@ -199,21 +199,31 @@ pub(crate) fn visit_jsonl(
     reader: impl Read,
     mut visit: impl FnMut(&[u8], &Value) -> Result<(), RehomeError>,
 ) -> Result<(), RehomeError> {
+    visit_jsonl_at(reader, |_, bytes, record| visit(bytes, record))
+}
+
+pub(super) fn visit_jsonl_at(
+    reader: impl Read,
+    mut visit: impl FnMut(u64, &[u8], &Value) -> Result<(), RehomeError>,
+) -> Result<(), RehomeError> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut line = Vec::new();
-    let mut first = true;
+    let mut offset = 0u64;
     while read_record(&mut reader, &mut line)? {
+        let start = offset;
+        offset = offset
+            .checked_add(line.len() as u64)
+            .ok_or_else(|| invalid("rollout offset overflow"))?;
         let mut bytes = line.strip_suffix(b"\n").unwrap_or(&line);
         bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        if first {
+        if start == 0 {
             bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            first = false;
         }
         if bytes.is_empty() {
             continue;
         }
         let value = serde_json::from_slice(bytes).map_err(json_error)?;
-        visit(bytes, &value)?;
+        visit(start, bytes, &value)?;
     }
     Ok(())
 }

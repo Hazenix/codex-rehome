@@ -47,6 +47,10 @@ interface SendPageProps {
   onHome: () => void;
 }
 
+function isMissingRollout(message: string | null) {
+  return message?.startsWith("Codex rollout unavailable for conversation ");
+}
+
 function isUnsupportedConversation(conversation: ConversationEntry, unsupportedPaths?: string[]) {
   if (!unsupportedPaths) return conversation.archive_path.toLowerCase().endsWith(".jsonl.zst");
   const relative = "/" + conversation.archive_path.replace(/^codex\//, "");
@@ -351,7 +355,7 @@ export default function SendPage({
       // A busy profile is recoverable in place, with the same selection.
       const code = typeof caught === "object" && caught !== null && "code" in caught
         ? caught.code : null;
-      if ((!includeProjectFiles && code === "codex_running") || message.startsWith("Codex rollout unavailable for conversation ")) {
+      if ((!includeProjectFiles && code === "codex_running") || isMissingRollout(message)) {
         setProfileIssue(message);
         return;
       }
@@ -418,7 +422,7 @@ export default function SendPage({
     }
   }
   const profileBusy = profileIssue?.startsWith("当前数据目录仍在使用。");
-  const missingRollout = profileIssue?.startsWith("Codex rollout unavailable for conversation ");
+  const missingRollout = isMissingRollout(profileIssue);
   const processes = profileBusy ? profileIssue?.split("\n")[1] : null;
   const summary = t(
     "{projects} 个项目 · {conversations} 个对话 · {skills} 个 Skills",

@@ -446,8 +446,9 @@ fn discovered_conversations(
     let mut catalog = super::segments::Catalog::default();
     let index = read_session_index_entries(session_index_path, warnings);
     let mut conversations = Vec::new();
+    let sources = super::rollout::ExportSources::new(codex_home, paths);
     for path in paths {
-        let session = match read_session_metadata_file(path) {
+        let session = match read_discovered_rollout(path, &sources) {
             Ok(Some(session)) => session,
             Ok(None) => {
                 if is_compressed_rollout(path) {
@@ -626,6 +627,33 @@ fn canonical_rollout_path(path: &Path) -> io::Result<PathBuf> {
         }
         Err(error)
     })
+}
+
+// Directory enumeration and header reads are separate. Preserve the original
+// path as the inventory key, including when a physical segment just changed form.
+fn read_discovered_rollout(
+    path: &Path,
+    sources: &super::rollout::ExportSources<'_>,
+) -> io::Result<Option<SessionMetadata>> {
+    let result = read_session_metadata_file(path);
+    let missing = match &result {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(Some(meta)) => meta.fields["_rehome_unreadable"] == true,
+        Ok(None) => false,
+    };
+    if missing {
+        let logical = super::rollout::logical_path(path);
+        if let Some((_, owner)) = logical
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(super::rollout::filename_identity)
+        {
+            if let Ok(Some(sibling)) = sources.replacement(path, owner) {
+                return super::rollout::metadata(&sibling);
+            }
+        }
+    }
+    result
 }
 
 fn read_session_metadata_file(path: &Path) -> io::Result<Option<SessionMetadata>> {
@@ -1546,6 +1574,36 @@ fn portable_project_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_lookup_follows_both_storage_transitions_after_enumeration() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = uuid::Uuid::new_v4();
+        let segment = uuid::Uuid::new_v4();
+        let path = root.path().join(format!("rollout-{owner}_{segment}.jsonl"));
+        let compressed = path.with_extension("jsonl.zst");
+        let body = serde_json::json!({"type":"session_meta","payload":{"id":owner,"history_mode":"paginated"}}).to_string();
+        for to_compressed in [true, false] {
+            let listed = if to_compressed { &path } else { &compressed };
+            let sources =
+                crate::core::rollout::ExportSources::new(root.path(), std::slice::from_ref(listed));
+            if to_compressed {
+                std::fs::write(
+                    &compressed,
+                    zstd::stream::encode_all(body.as_bytes(), 3).unwrap(),
+                )
+                .unwrap();
+            } else {
+                std::fs::write(&path, &body).unwrap();
+                std::fs::remove_file(&compressed).unwrap();
+            }
+            let meta = super::read_discovered_rollout(listed, &sources)
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.task_id, owner);
+            assert_eq!(meta.fields["history_mode"], "paginated");
+        }
+    }
+
     #[test]
     fn install_namespace_is_stable_and_not_the_codex_installation_id() {
         let root = tempfile::tempdir().unwrap();

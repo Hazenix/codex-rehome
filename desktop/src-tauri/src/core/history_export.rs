@@ -6,7 +6,7 @@ use super::{
     models::ConversationEntry,
     segments::{Layouts, Span},
     session::{metadata_uuid, session_metadata_from_value},
-    session_stream::{prefix_offset, visit_jsonl, MAX_RECORD_BYTES},
+    session_stream::{visit_jsonl_at, MAX_RECORD_BYTES},
 };
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{self, BufWriter, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -90,6 +90,38 @@ struct SelectedHistory {
     rollout_path: PathBuf,
     has_local_turn: bool,
     has_realtime: bool,
+    settings: SettingsTail,
+}
+
+/// Settings can be appended after the last projected turn. Never advance the
+/// packaged cursor across messages, other owners, gaps or partial records.
+#[derive(Default, Debug)]
+pub(super) struct SettingsTail {
+    start: Option<(u64, u64)>,
+    next: Option<u64>,
+}
+
+impl SettingsTail {
+    pub fn observe(&mut self, offset: u64, record: &Value, owner: Uuid) {
+        let ordinal = record["ordinal"].as_u64();
+        let payload = &record["payload"];
+        if let Some(current) = ordinal.filter(|_| {
+            ordinal == self.next
+                && record["type"] == "event_msg"
+                && payload["type"] == "thread_settings_applied"
+                && metadata_uuid(payload, &["thread_id"]) == Some(owner)
+                && payload["thread_settings"].is_object()
+        }) {
+            self.start.get_or_insert((offset, current));
+        } else {
+            self.start = None;
+        }
+        self.next = ordinal.and_then(|n| n.checked_add(1));
+    }
+
+    fn advance(&self, offset: u64, ordinal: u64) -> Option<u64> {
+        self.next.filter(|_| self.start == Some((offset, ordinal)))
+    }
 }
 
 /// Match the records materialized by Codex's canonical history projectors.
@@ -144,11 +176,13 @@ pub(super) fn stage_with_layouts(
         let path = safe_staged_rollout(staging, &chat.archive_path)?;
         let mut paginated = false;
         let mut inline_parent = None;
-        let mut record_number = 0;
+        let mut record_number = 0_u64;
+        let mut settings = SettingsTail::default();
         let mut has_local_turn = false;
         let mut has_realtime = false;
-        visit_jsonl(File::open(&path).map_err(invalid)?, |_, value| {
+        visit_jsonl_at(File::open(&path).map_err(invalid)?, |offset, _, value| {
             record_number += 1;
+            settings.observe(offset, value, chat.task_id);
             if let Some(metadata) = (value.get("type").and_then(Value::as_str)
                 == Some("session_meta"))
             .then(|| session_metadata_from_value(value.clone()))
@@ -194,6 +228,7 @@ pub(super) fn stage_with_layouts(
                 rollout_path: path,
                 has_local_turn,
                 has_realtime,
+                settings,
             });
         }
         progress.advance(1);
@@ -294,6 +329,9 @@ fn validate_span(db: &Connection, span: &Span) -> Result<u64, RehomeError> {
             span.id
         )));
     };
+    if bytes < span.bytes && span.settings.advance(bytes, end) == Some(span.end) {
+        return Ok(span.end);
+    }
     if bytes < span.bytes
         || end < span.end
         || (span.complete && (bytes != span.bytes || end != span.end))
@@ -531,32 +569,9 @@ fn validate_projection(
         }
         let mut next = ordinal as u64;
         if offset as u64 != rollout_bytes {
-            // Codex sometimes appends settings after the last projected record.
-            // Only advance the packaged cursor over a verified settings-only tail.
-            let incomplete = || {
+            next = chat.settings.advance(offset as u64, next).ok_or_else(|| {
                 invalid(format!("projection is incomplete for persisted conversation {}; finish reading its history in the source Codex before exporting", chat.id))
-            };
-            let mut file = File::open(&chat.rollout_path).map_err(invalid)?;
-            if next == 0 || prefix_offset(&mut file, next)? != offset as u64 {
-                return Err(incomplete());
-            }
-            file.seek(SeekFrom::Start(offset as u64)).map_err(invalid)?;
-            visit_jsonl(file, |_, record| {
-                let payload = &record["payload"];
-                if record["ordinal"].as_u64() != Some(next)
-                    || record["type"] != "event_msg"
-                    || payload["type"] != "thread_settings_applied"
-                    || metadata_uuid(payload, &["thread_id"]) != Some(chat.id)
-                    || !payload["thread_settings"].is_object()
-                {
-                    return Err(incomplete());
-                }
-                next = next.checked_add(1).ok_or_else(incomplete)?;
-                Ok(())
             })?;
-            if next == ordinal as u64 {
-                return Err(incomplete());
-            }
         }
         cursor = Some((rollout_bytes, next));
     } else if chat.has_local_turn || chat.has_realtime {
@@ -739,6 +754,122 @@ mod tests {
     }
 
     #[test]
+    fn session_only_export_of_a_reverted_inline_fork_keeps_its_settings_tail(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::{
+            models::CreatePackageRequest, package::create_package_with_project_references,
+        };
+        use std::io::Read;
+        let (_root, home, staging, chats) = fixture();
+        let owner = chats[0].task_id;
+        let parent = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        let home = home.canonicalize()?;
+        let path = home.join(format!("sessions/rollout-{owner}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        let header = json!({"type":"session_meta","ordinal":0,"payload":{"id":owner,"history_mode":"paginated","forked_from_id":parent}});
+        let inherited = json!({"type":"session_meta","ordinal":1,"payload":{"id":parent,"history_mode":"paginated"}});
+        let message =
+            json!({"type":"response_item","ordinal":2,"payload":{"text":"visible-message"}});
+        let prefix = format!("{header}\n{inherited}\n{message}\n");
+        let old = format!(
+            "{prefix}{}\n",
+            json!({"type":"response_item","ordinal":3,"payload":{"text":"reverted-message"}})
+        );
+        fs::write(&path, &old)?;
+        let replacement = path.with_file_name(format!("rollout-{owner}_{active}.jsonl"));
+        let current = json!({"type":"session_meta","ordinal":3,"payload":{"id":owner,"history_mode":"paginated","forked_from_id":parent,"history_base":{"thread_id":owner,"end_ordinal_exclusive":3,"end_byte_offset":prefix.len()}}});
+        let settings = json!({"ordinal":4,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":owner,"thread_settings":{}}});
+        fs::write(&replacement, format!("{current}\n{settings}\n"))?;
+        let state = Connection::open(home.join("state_5.sqlite"))?;
+        state.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)")?;
+        state.execute(
+            "INSERT INTO threads VALUES(?1,?2)",
+            (owner.to_string(), replacement.to_string_lossy().as_ref()),
+        )?;
+        drop(state);
+        let db = Connection::open(home.join("thread_history_1.sqlite"))?;
+        db.execute_batch("DELETE FROM thread_turns;DELETE FROM thread_items;")?;
+        db.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset=?1,next_rollout_ordinal=4",[old.len() as i64])?;
+        db.execute(
+            "INSERT INTO thread_history_projection_state VALUES(?1,?2,4)",
+            (active.to_string(), current.to_string().len() as i64 + 1),
+        )?;
+        drop(db);
+        let package = create_package_with_project_references(
+            CreatePackageRequest {
+                codex_home: home,
+                conversation_ids: vec![owner],
+                source_device_id: Uuid::nil(),
+                output_path: staging.join("fork.rehome"),
+                project_paths: vec![],
+                skill_paths: vec![],
+                plugin_paths: vec![],
+                generated_image_paths: vec![],
+            },
+            &[],
+        )?;
+        let mut archive = zip::ZipArchive::new(File::open(package.package_path)?)?;
+        let mut body = String::new();
+        archive
+            .by_name(&format!("codex/sessions/rollout-{owner}.jsonl"))?
+            .read_to_string(&mut body)?;
+        assert!(body.contains("visible-message") && body.contains("thread_settings_applied"));
+        assert!(!body.contains("reverted-message"));
+        let projection: Value = serde_json::from_reader(archive.by_name(HISTORY_SOURCE)?)?;
+        assert_eq!(projection["columns"]["next_rollout_ordinal"], 4);
+        assert_eq!(
+            projection["columns"]["next_rollout_byte_offset"],
+            body.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_tail_cannot_hide_unprojected_turns_or_foreign_settings() {
+        for case in ["own", "foreign", "gap", "message", "wrong byte"] {
+            let (_root, home, staging, chats) = fixture();
+            let owner = chats[0].task_id;
+            let header = json!({"ordinal":0,"type":"session_meta","payload":{"id":owner,"history_mode":"paginated"}});
+            let turn = json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}});
+            let prefix = format!("{header}\r\n{turn}\r\n");
+            let mut tail = json!({"ordinal":2,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":owner,"thread_settings":{}}});
+            match case {
+                "foreign" => tail["payload"]["thread_id"] = json!(Uuid::new_v4()),
+                "gap" => tail["ordinal"] = json!(3),
+                "message" => tail["payload"]["type"] = json!("task_started"),
+                _ => {}
+            }
+            fs::write(
+                staging.join(&chats[0].archive_path),
+                format!("{prefix}{tail}\n"),
+            )
+            .unwrap();
+            let db = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+            db.execute(
+                "UPDATE thread_history_projection_state SET next_rollout_byte_offset=?1",
+                [prefix.len() as i64 - i64::from(case == "wrong byte")],
+            )
+            .unwrap();
+            drop(db);
+            let result = stage(&home, &staging, &chats);
+            if case == "own" {
+                result.unwrap().unwrap();
+                let output = fs::read_to_string(staging.join(HISTORY_SOURCE)).unwrap();
+                assert!(output.contains("turn-1") && output.contains("\"next_rollout_ordinal\":3"));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .message
+                        .contains("projection is incomplete"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn settings_only_tail_advances_the_exported_cursor_without_changing_source() {
         let (_root, home, staging, chats) = fixture();
         let owner = chats[0].task_id;
@@ -812,6 +943,7 @@ mod tests {
                 spans: vec![
                     Span {
                         id: prefix,
+                        settings: SettingsTail::default(),
                         first: 1,
                         end: 3,
                         dest: 1,
@@ -822,6 +954,7 @@ mod tests {
                     },
                     Span {
                         id: owner,
+                        settings: SettingsTail::default(),
                         first: 4,
                         end: 5,
                         dest: 3,
