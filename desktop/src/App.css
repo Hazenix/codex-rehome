@@ -1011,38 +1011,38 @@ td code {
   max-width: 520px;
   line-height: 1.8;
 }
-.processing-page.export-processing {
+.processing-page.transfer-processing {
   padding-block: 28px;
   justify-content: safe center;
 }
-.export-progress {
+.transfer-progress {
   width: min(100%, 560px);
   margin-top: 26px;
   font-variant-numeric: tabular-nums;
   text-align: left;
 }
-.export-steps,
-.export-steps li,
-.export-progress-row {
+.transfer-steps,
+.transfer-steps li,
+.transfer-progress-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.export-steps {
+.transfer-steps {
   padding: 0;
   margin: 0 0 32px;
   color: var(--muted);
   font-size: 13px;
 }
-.export-steps li:not(:last-child) {
+.transfer-steps li:not(:last-child) {
   flex: 1 1 auto;
 }
-.export-steps li:not(:last-child)::after {
+.transfer-steps li:not(:last-child)::after {
   content: "";
   flex: 1;
   border-top: 1px solid var(--line);
 }
-.export-steps li span {
+.transfer-steps li span {
   display: grid;
   place-items: center;
   border: 1px solid var(--line);
@@ -1051,54 +1051,54 @@ td code {
   height: 24px;
   flex-shrink: 0;
 }
-.export-steps li[aria-current],
-.export-progress-row b {
+.transfer-steps li[aria-current],
+.transfer-progress-row b {
   color: var(--accent);
   font-weight: 600;
 }
-.export-steps li[aria-current] span {
+.transfer-steps li[aria-current] span {
   background: var(--accent);
   border-color: var(--accent);
   color: white;
 }
-.export-steps li.complete span {
+.transfer-steps li.complete span {
   background: var(--selection);
   color: var(--accent);
 }
-.export-progress-row {
+.transfer-progress-row {
   justify-content: space-between;
   flex-wrap: wrap;
   font-size: 14px;
 }
-.export-progress-row b {
+.transfer-progress-row b {
   margin-left: 14px;
 }
-.export-progress progress {
+.transfer-progress progress {
   display: block;
   width: 100%;
   height: 11px;
   margin: 12px 0;
   accent-color: var(--accent);
 }
-.export-progress progress[value] {
+.transfer-progress progress[value] {
   appearance: none;
   -webkit-appearance: none;
 }
-.export-progress progress[value]::-webkit-progress-bar {
+.transfer-progress progress[value]::-webkit-progress-bar {
   border-radius: 6px;
   background: #dce5ea;
   overflow: hidden;
 }
-.export-progress progress[value]::-webkit-progress-value {
+.transfer-progress progress[value]::-webkit-progress-value {
   background: var(--accent);
   border-radius: 6px;
 }
-.export-times,
-.processing-page .export-progress p {
+.transfer-times,
+.processing-page .transfer-progress p {
   color: var(--muted);
   font-size: 13px;
 }
-.processing-page .export-progress p {
+.processing-page .transfer-progress p {
   text-align: center;
   max-width: none;
   margin: 28px 0 0;

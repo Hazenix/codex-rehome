@@ -3,6 +3,7 @@ use super::{
     attachments,
     error::{ErrorCode, RehomeError},
     history_export::{requires_projection, validate_schema, TABLES},
+    import_progress::{ImportReporter, ImportStage},
     models::{PlannedSession, ReferenceRewrite},
     session_stream::{visit_jsonl, MAX_RECORD_BYTES},
 };
@@ -48,13 +49,30 @@ pub(crate) fn validate_database(database: &Path) -> Result<(), RehomeError> {
 }
 
 /// Validate and spool bounded rows before changing SQL; failures roll back the whole projection.
-pub(crate) fn merge(
+#[cfg(test)]
+fn merge(
     database: &Path,
     payload: impl Read,
     sessions: &[PlannedSession],
     rewrites: &[ReferenceRewrite],
 ) -> Result<(), RehomeError> {
     super::bridge::reject_hard_linked_sqlite(database)?;
+    merge_with_progress(
+        database,
+        payload,
+        sessions,
+        rewrites,
+        &mut ImportReporter::default(),
+    )
+}
+
+pub(crate) fn merge_with_progress(
+    database: &Path,
+    payload: impl Read,
+    sessions: &[PlannedSession],
+    rewrites: &[ReferenceRewrite],
+    progress: &mut ImportReporter<'_>,
+) -> Result<(), RehomeError> {
     let planned = sessions
         .iter()
         .map(|session| (session.source_task_id, session))
@@ -106,6 +124,7 @@ pub(crate) fn merge(
         spool.write_all(b"\n").map_err(failed)?;
         Ok(())
     })?;
+    progress.begin(ImportStage::HistoryPositions, sessions.len() as u64);
     let mut positions = HashMap::new();
     for session in sessions {
         let needed = required.remove(&session.source_task_id).unwrap_or_default();
@@ -148,6 +167,7 @@ pub(crate) fn merge(
             return Err(failed("duplicate history projection state"));
         }
         positions.insert(session.source_task_id, offsets);
+        progress.advance(1);
     }
     let mut attachments_by_thread: HashMap<Uuid, Vec<&ReferenceRewrite>> = HashMap::new();
     for rewrite in rewrites
@@ -174,6 +194,10 @@ pub(crate) fn merge(
                 .map_err(failed)?;
         }
     }
+    progress.begin(
+        ImportStage::HistoryRows,
+        counts.values().sum::<usize>() as u64,
+    );
     visit_jsonl(spool, |_, value| {
         let mut row = validate_row(value)?;
         let session = planned
@@ -270,6 +294,7 @@ pub(crate) fn merge(
                 params_from_iter(values),
             )
             .map_err(failed)?;
+        progress.advance(1);
         Ok(())
     })?;
     transaction.commit().map_err(failed)

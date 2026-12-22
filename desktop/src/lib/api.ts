@@ -7,6 +7,7 @@ import type {
   CreatePackageRequest,
   ExportHistory,
   ExportProgress,
+  ImportProgress,
   FileConflictResolution,
   PackagePreview,
   RegistrationStatus,
@@ -39,21 +40,31 @@ export function discoverCodex(): Promise<CodexInventory> {
   return invoke("discover_codex");
 }
 
-export async function createPackage(
-  selection: CreatePackageRequest,
-  onProgress: (progress: ExportProgress) => void,
-): Promise<CreatePackageReport | null> {
-  const channel = new Channel<ExportProgress>(onProgress);
+async function invokeWithProgress<T, P>(
+  command: string,
+  args: Record<string, unknown>,
+  onProgress: (progress: P) => void,
+): Promise<T> {
+  const channel = new Channel<P>(onProgress);
   try {
-    return await invoke<CreatePackageReport | null>("create_package", { selection, onProgress: channel });
+    return await invoke<T>(command, { ...args, onProgress: channel });
   } finally {
     // An IPC message queued before a failure or cancellation must not update a retry.
     channel.onmessage = () => {};
   }
 }
 
-export function inspectPackage(): Promise<PackagePreview | null> {
-  return invoke("inspect_package");
+export function createPackage(
+  selection: CreatePackageRequest,
+  onProgress: (progress: ExportProgress) => void,
+): Promise<CreatePackageReport | null> {
+  return invokeWithProgress("create_package", { selection }, onProgress);
+}
+
+type ImportListener = (progress: ImportProgress) => void;
+
+export function inspectPackage(onProgress: ImportListener): Promise<PackagePreview | null> {
+  return invokeWithProgress("inspect_package", {}, onProgress);
 }
 
 export function rememberExportPackage(): Promise<ExportHistory | null> {
@@ -62,33 +73,35 @@ export function rememberExportPackage(): Promise<ExportHistory | null> {
 
 export async function selectRestoreDestinations(
   packageSelectionId: string,
-  reuseSavedMappings = false,
+  reuseSavedMappings: boolean,
+  onProgress: ImportListener,
 ): Promise<RestoreLocationSelection | null> {
-  const response = await invoke<
+  const response = await invokeWithProgress<
     | ({ action: "destinations" } & RestoreLocationSelection)
     | { action: "plan"; plan: RestorePlan }
-    | null
+    | null, ImportProgress
   >("build_restore_plan", {
     request: {
       action: "select_destinations",
       package_selection_id: packageSelectionId,
       ...(reuseSavedMappings ? { reuse_saved_mappings: true } : {}),
     },
-  });
+  }, onProgress);
   return response?.action === "destinations" ? response : null;
 }
 
 export async function buildRestorePlan(
   packageSelectionId: string,
   destinationSelectionId: string,
-  conflictResolution?: FileConflictResolution,
-  copyConflictingConversations = false,
+  conflictResolution: FileConflictResolution | undefined,
+  copyConflictingConversations: boolean,
+  onProgress: ImportListener,
 ): Promise<RestorePlan> {
-  const response = await invoke<{
+  const response = await invokeWithProgress<{
     action: "plan";
     plan: RestorePlan;
     configuration_differences?: ConfigurationDifference[] | null;
-  } | null>(
+  } | null, ImportProgress>(
     "build_restore_plan",
     {
       request: {
@@ -99,13 +112,14 @@ export async function buildRestorePlan(
         ...(copyConflictingConversations ? { copy_conflicting_conversations: true } : {}),
       },
     },
+    onProgress,
   );
   if (response?.action !== "plan") throw new Error("恢复位置选择已取消");
   return { ...response.plan, configuration_differences: response.configuration_differences };
 }
 
-export function applyRestore(planId: string, options: RestoreOptions): Promise<RestoreReport> {
-  return invoke("apply_restore", { selection: { plan_id: planId, ...options } });
+export function applyRestore(planId: string, options: RestoreOptions, onProgress: ImportListener): Promise<RestoreReport> {
+  return invokeWithProgress("apply_restore", { selection: { plan_id: planId, ...options } }, onProgress);
 }
 
 export function listTransactions(): Promise<TransactionHistory> {

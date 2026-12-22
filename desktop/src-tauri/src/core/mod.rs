@@ -8,6 +8,7 @@ pub mod exclusions;
 pub mod export_progress;
 pub(crate) mod history_export;
 pub(crate) mod history_import;
+pub mod import_progress;
 pub(crate) mod legacy;
 pub(crate) mod lineage;
 pub mod models;

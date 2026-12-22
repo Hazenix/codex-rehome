@@ -154,12 +154,12 @@ it("can plan copies after importing the unaffected conversations", async () => {
   await user.click(await screen.findByRole("button", { name: "预览将暂缓会话导入为副本" }));
 
   expect(await screen.findByText("Updated chat · ReHome")).toBeVisible();
-  expect(api.buildRestorePlan).toHaveBeenLastCalledWith(preview.selection_id, "13131313-1313-4131-8131-131313131313", undefined, true);
+  expect(api.buildRestorePlan).toHaveBeenLastCalledWith(preview.selection_id, "13131313-1313-4131-8131-131313131313", undefined, true, expect.any(Function));
   expect(api.applyRestore).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("button", { name: "导入到 Codex" })).toBeDisabled();
   await confirm();
   await user.click(screen.getByRole("button", { name: "导入到 Codex" }));
-  expect(api.applyRestore).toHaveBeenLastCalledWith("copy-plan", expect.anything());
+  expect(api.applyRestore).toHaveBeenLastCalledWith("copy-plan", expect.anything(), expect.any(Function));
   expect(await screen.findByText("已核对 1 个对话")).toBeVisible();
 });
 
@@ -649,6 +649,45 @@ describe("V2 utility safeguards", () => {
     expect(within(footer).getByRole("button")).toBeEnabled();
     expect(within(footer).getByText("更新未完成，点击重试")).toBeVisible();
   });
+  it("reports the initial package check, folder lookup and preview, clearing progress after cancellation", async () => {
+    const user = userEvent.setup();
+    let cancel!: (value: null) => void;
+    api.inspectPackage.mockReturnValueOnce(new Promise(resolve => { cancel = resolve; }));
+    render(<App />);
+    await screen.findByText(inventory.codex_home);
+    await user.click(screen.getByRole("button", { name: "前往导入" }));
+    await user.click(screen.getByRole("button", { name: "选择迁移包" }));
+    const inspect = api.inspectPackage.mock.calls[0][0];
+    act(() => inspect({ step: "opening", stage: "reading", completed: 1024, total: 2048, elapsed_ms: 100, stage_ms: 100 }));
+    expect(screen.getByText("1.0 KB / 2.0 KB")).toBeVisible();
+    expect(screen.getByText("正在估算时间")).toBeVisible();
+    act(() => inspect({ step: "opening", stage: "checking_chats", completed: 25, total: 100, elapsed_ms: 7000, stage_ms: 4000 }));
+    expect(screen.getByText("正在检查对话内容")).toBeVisible();
+    expect(screen.getByText("当前步骤还需约 00:12")).toBeVisible();
+    await act(async () => cancel(null));
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "选择迁移包" }));
+    await user.click(await screen.findByRole("button", { name: "继续" }));
+    let choose!: (value: unknown) => void;
+    api.selectRestoreDestinations.mockReturnValueOnce(new Promise(resolve => { choose = resolve; }));
+    await user.click(screen.getByRole("button", { name: "选择项目保存位置" }));
+    const mapping = api.selectRestoreDestinations.mock.calls[0][2];
+    act(() => mapping({ step: "mapping", stage: "choosing_folder", completed: 0, total: 0, elapsed_ms: 800, stage_ms: 0 }));
+    expect(screen.getByText("请选择本机目录")).toBeVisible();
+    expect(screen.queryByText(/还需约/)).toBeNull();
+    await act(async () => choose({ selection_id: "selected", projects_root: "test", backup_root: "backup" }));
+    let planned!: (value: typeof basePlan) => void;
+    api.buildRestorePlan.mockReturnValueOnce(new Promise(resolve => { planned = resolve; }));
+    await user.click(screen.getByRole("button", { name: "预览导入内容" }));
+    const previewProgress = api.buildRestorePlan.mock.calls[0][4];
+    act(() => previewProgress({ step: "comparing", stage: "comparing_chats", completed: 3, total: 4, elapsed_ms: 500, stage_ms: 100 }));
+    act(() => inspect({ step: "opening", stage: "entries", completed: 1, total: 10, elapsed_ms: 1000, stage_ms: 100 }));
+    expect(screen.getByText("正在比对本机对话")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "75");
+    await act(async () => planned(basePlan));
+    expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+
   it("locks navigation during an actual restore and shows no fabricated progress stages", async () => {
     const user = userEvent.setup();
     let reject!: (reason: unknown) => void;
@@ -671,7 +710,21 @@ describe("V2 utility safeguards", () => {
         "button",
       ),
     ).toBeDisabled();
-    expect(screen.queryByLabelText("导入进度")).toBeNull();
+    const bar = screen.getByRole("progressbar", { name: "导入进度" });
+    expect(bar).not.toHaveAttribute("value");
+    const notify = api.applyRestore.mock.calls[0][2];
+    act(() => notify({ step: "writing", stage: "sessions", completed: 938, total: 3752, elapsed_ms: 23000, stage_ms: 5000 }));
+    expect(screen.getByText("938 / 3752 个对话")).toBeVisible();
+    expect(bar).toHaveAttribute("value", "25");
+    expect(screen.getByText("当前步骤还需约 00:15")).toBeVisible();
+    expect(screen.getByText("已用时 00:23")).toBeVisible();
+    act(() => notify({ step: "merging", stage: "history_rows", completed: 2, total: 4, elapsed_ms: 25000, stage_ms: 100 }));
+    expect(bar).toHaveAttribute("value", "50");
+    expect(screen.getByText("2 / 4 条记录")).toBeVisible();
+    expect(screen.queryByText("当前步骤还需约 00:15")).toBeNull();
+    act(() => notify({ step: "verifying", stage: "rolling_back", completed: 0, total: 0, elapsed_ms: 29000, stage_ms: 0 }));
+    expect(screen.getByText("导入未完成，正在自动回滚")).toBeVisible();
+    expect(bar).not.toHaveAttribute("value");
     await act(async () => reject(new Error("test stop")));
     expect(
       within(screen.getByRole("contentinfo", { name: "版本与更新" })).getByRole(

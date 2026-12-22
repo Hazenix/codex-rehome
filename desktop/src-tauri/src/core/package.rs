@@ -6,6 +6,7 @@ use crate::core::{
     error::{ErrorCode, RehomeError},
     exclusions::is_forbidden,
     export_progress::{ExportStage, Reporter},
+    import_progress::ImportStage,
     models::{
         ContentCounts, ConversationEntry, CreatePackageReport, CreatePackageRequest,
         ExclusionSummary, PackageManifest, PackageMode, PackagePreview, ProjectEntry,
@@ -553,6 +554,7 @@ impl VerifiedPackage {
 
     pub(crate) fn open_payload_archive(
         &self,
+        progress: &mut impl InspectionProgress,
     ) -> Result<AuthenticatedPayloadArchive<'_>, RehomeError> {
         let metadata = fs::metadata(&self.preview.package_path)
             .map_err(|error| package_invalid(format!("could not inspect package: {error}")))?;
@@ -566,7 +568,8 @@ impl VerifiedPackage {
         }
         let mut file = fs::File::open(&self.preview.package_path)
             .map_err(|error| package_invalid(format!("could not reopen package: {error}")))?;
-        let archive_hash = hash_archive_file(&mut file)?;
+        progress.begin_inspection_phase(ImportStage::Digest, self.archive_size_bytes);
+        let archive_hash = hash_archive_file(&mut progress.track(&mut file))?;
         if !archive_hash.eq_ignore_ascii_case(&self.preview.archive_hash) {
             return Err(package_invalid(
                 "package archive changed after restore planning",
@@ -613,16 +616,44 @@ impl AuthenticatedPayloadArchive<'_> {
 }
 
 pub fn inspect_package(path: &Path) -> Result<PackagePreview, RehomeError> {
-    Ok(inspect_package_for_planning(path)?.preview)
+    Ok(inspect_with_progress(path, &mut Reporter::default())?.preview)
 }
 
-pub(crate) fn inspect_package_for_planning(path: &Path) -> Result<VerifiedPackage, RehomeError> {
-    inspect_with_progress(path, &mut Reporter::default())
+// Export verifies two passes of a known archive. Import first learns the
+// entry and session counts as validation proceeds, so it reports each phase.
+pub(crate) trait InspectionProgress {
+    fn begin_inspection_phase(&mut self, _phase: ImportStage, _total: u64) {}
+    fn entry_checked(&mut self) {}
+    fn begin_chat_checks(&mut self, chats: usize, archive_size: u64);
+    fn chat_checked(&mut self);
+    fn bytes_read(&mut self, count: u64);
+    fn track<R: Read>(&mut self, reader: R) -> CountedReader<'_, R, Self>
+    where
+        Self: Sized,
+    {
+        CountedReader {
+            reader,
+            progress: self,
+        }
+    }
 }
 
-fn inspect_with_progress(
+pub(crate) struct CountedReader<'a, R, P> {
+    reader: R,
+    progress: &'a mut P,
+}
+
+impl<R: Read, P: InspectionProgress> Read for CountedReader<'_, R, P> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.progress.bytes_read(count as u64);
+        Ok(count)
+    }
+}
+
+pub(crate) fn inspect_with_progress(
     path: &Path,
-    progress: &mut Reporter<'_>,
+    progress: &mut impl InspectionProgress,
 ) -> Result<VerifiedPackage, RehomeError> {
     if let Some(package) = crate::core::legacy::inspect_schema_v3(path, progress)? {
         return Ok(package);
@@ -633,12 +664,14 @@ fn inspect_with_progress(
     let archive_modified = archive_metadata.modified().map_err(io_package_error)?;
     let mut file = fs::File::open(path)
         .map_err(|error| package_invalid(format!("could not open package: {error}")))?;
+    progress.begin_inspection_phase(ImportStage::Digest, archive_size_bytes);
     let archive_hash = hash_archive_file(&mut progress.track(&mut file))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| package_invalid(format!("could not rewind package: {error}")))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|error| package_invalid(format!("invalid ZIP container: {error}")))?;
     ensure_archive_entry_count(archive.len())?;
+    progress.begin_inspection_phase(ImportStage::Entries, archive.len() as u64);
 
     let mut names = Vec::with_capacity(archive.len());
     let mut paths = PortablePathRegistry::default();
@@ -676,6 +709,7 @@ fn inspect_with_progress(
         names.push(preview_name);
 
         if entry.is_dir() {
+            progress.entry_checked();
             continue;
         }
         ensure_archive_entry_size(&normalized, entry.size())?;
@@ -707,6 +741,7 @@ fn inspect_with_progress(
                 );
             }
         }
+        progress.entry_checked();
     }
 
     let manifest_bytes = manifest_bytes
@@ -779,6 +814,7 @@ fn inspect_with_progress(
     let mut file = archive.into_inner();
     file.seek(SeekFrom::Start(0))
         .map_err(|error| package_invalid(format!("could not rewind package: {error}")))?;
+    progress.begin_inspection_phase(ImportStage::FinalDigest, archive_size_bytes);
     let final_archive_hash = hash_archive_file(&mut progress.track(&mut file))?;
     if final_archive_hash != archive_hash {
         return Err(package_invalid(

@@ -22,6 +22,7 @@ import { useI18n } from "../../lib/i18n";
 import Modal from "../../components/Modal";
 import StepBar from "../../components/StepBar";
 import SupportPanel from "../support/SupportPanel";
+import ImportProgressPanel from "./ImportProgressPanel";
 import {
   errorMessage,
   supportIdFromError,
@@ -29,6 +30,7 @@ import {
   type CodexInventory,
   type FileConflictResolution,
   type PackagePreview,
+  type ImportProgress,
   type ProjectRegistration,
   type RegistrationStatus,
   type RestoreLocationSelection,
@@ -95,29 +97,40 @@ export default function ReceivePage({
     Record<string, string>
   >({});
   const requestGeneration = useRef(0);
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
+
+  function startProgress(next: Exclude<typeof phase, "idle">) {
+    const generation = ++requestGeneration.current;
+    setProgress(null);
+    setPhase(next);
+    onOperationStart();
+    // Inspecting a sessions-only package can immediately start a second IPC
+    // call to look up mappings. Keep the elapsed clock running across both.
+    let started: number | undefined;
+    function onProgress(event: ImportProgress) {
+      if (generation !== requestGeneration.current) return;
+      const now = performance.now();
+      started ??= now - event.elapsed_ms;
+      setProgress({ ...event, elapsed_ms: Math.max(event.elapsed_ms, now - started) });
+    }
+    return { generation, onProgress };
+  }
 
   async function choosePackage() {
     if (phase !== "idle") return;
-    const generation = ++requestGeneration.current;
     setError(null);
     setSupportId(null);
-    setPhase("inspecting");
-    onOperationStart();
+    const { generation, onProgress } = startProgress("inspecting");
     try {
-      const inspected = await inspectPackage();
+      const inspected = await inspectPackage(onProgress);
       if (generation !== requestGeneration.current) return;
       if (inspected) {
         setPreview(inspected);
         setStep("package");
         clearRestoreSelection();
-        if (inspected.manifest.counts.projects === 0) {
-          const selected = await selectRestoreDestinations(
-            inspected.selection_id,
-          );
-          if (generation !== requestGeneration.current) return;
-          setLocations(selected);
-        } else if (inspected.manifest.mode === "sessions_only") {
-          const selected = await selectRestoreDestinations(inspected.selection_id, true);
+        const hasProjects = inspected.manifest.counts.projects > 0;
+        if (!hasProjects || inspected.manifest.mode === "sessions_only") {
+          const selected = await selectRestoreDestinations(inspected.selection_id, hasProjects, onProgress);
           if (generation !== requestGeneration.current) return;
           setLocations(selected);
         } else {
@@ -137,13 +150,11 @@ export default function ReceivePage({
 
   async function chooseLocations() {
     if (!preview || phase !== "idle") return;
-    const generation = ++requestGeneration.current;
     setError(null);
     setSupportId(null);
-    setPhase("selecting");
-    onOperationStart();
+    const { generation, onProgress } = startProgress("selecting");
     try {
-      const selected = await selectRestoreDestinations(preview.selection_id);
+      const selected = await selectRestoreDestinations(preview.selection_id, false, onProgress);
       if (generation !== requestGeneration.current) return;
       if (selected) {
         setLocations(selected);
@@ -164,17 +175,16 @@ export default function ReceivePage({
     copyConflictingConversations = false,
   ) {
     if (!preview || !locations || phase !== "idle") return;
-    const generation = ++requestGeneration.current;
     setError(null);
     setSupportId(null);
-    setPhase("planning");
-    onOperationStart();
+    const { generation, onProgress } = startProgress("planning");
     try {
       const nextPlan = await buildRestorePlan(
         preview.selection_id,
         locations.selection_id,
         resolution ?? undefined,
         copyConflictingConversations,
+        onProgress,
       );
       if (generation === requestGeneration.current) {
         clearRestoreSelection();
@@ -227,13 +237,12 @@ export default function ReceivePage({
     if (!plan || !canRestore) return;
     setError(null);
     setSupportId(null);
-    setPhase("restoring");
-    onOperationStart();
+    const { onProgress } = startProgress("restoring");
     try {
       const restored = await applyRestore(plan.plan_id, {
         codex_closed_confirmed: true,
         register_projects: preview?.manifest.mode !== "sessions_only",
-      });
+      }, onProgress);
       setReport(restored);
       setStep("result");
     } catch (caught) {
@@ -337,17 +346,9 @@ export default function ReceivePage({
     setUseConfirmed(true);
     setUseDialog(false);
   }
-  if (phase === "restoring")
-    return (
-      <div className="page processing-page" aria-busy="true">
-        <LoaderCircle className="processing-icon spin" aria-hidden="true" />
-        <h1 ref={headingRef} tabIndex={-1}>
-          {t("正在恢复你的工作")}
-        </h1>
-        <p role="status">{t("请保持 ReHome 打开，完成后再重启 Codex。")}</p>
-        <p className="muted">{t("内容较多时可能需要几分钟。")}</p>
-      </div>
-    );
+  if (phase === "restoring" || phase === "planning" || (phase !== "idle" && progress)) {
+    return <ImportProgressPanel headingRef={headingRef} phase={phase} progress={progress} />;
+  }
   return (
     <div className="page receive-page">
       <StepBar label={stepLabel} onBack={back} busy={busy} />
@@ -516,9 +517,6 @@ export default function ReceivePage({
               disabled={!canPlan}
               onClick={() => void handlePlan()}
             >
-              {phase === "planning" && (
-                <LoaderCircle className="spin" aria-hidden="true" />
-              )}
               {t("预览导入内容")}
             </button>
           </footer>
@@ -865,7 +863,7 @@ export default function ReceivePage({
       {phase !== "idle" && (
         <p role="status" className="inline-state">
           <LoaderCircle className="spin" aria-hidden="true" />
-          {t("正在处理，请稍候…")}
+          {t(phase === "inspecting" ? "请选择迁移包文件" : "正在检查导入环境")}
         </p>
       )}
       {error && (

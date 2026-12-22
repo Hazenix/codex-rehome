@@ -4,20 +4,25 @@ use crate::core::{
     discovery::{discover_codex as core_discover_codex, resolve_codex_home, DiscoveryContext},
     error::{ErrorCode, RehomeError},
     export_progress::{ExportProgress, ExportStage, Reporter},
+    import_progress::{ImportProgress, ImportReporter, ImportStage, ImportStep},
     models::{
         CodexInventory, ContentCounts, CreatePackageReport, CreatePackageRequest,
         FileConflictResolution, PackageMode, PackagePreview, ProjectEntry, RecoveryStatus,
         RegistrationStatus, RestoreOptions, RestorePlan, RestoreReport, RollbackReport, SourceOs,
         TargetInventory, TransactionHistory, TransactionSummary,
     },
-    package::{create_verified_package_replacing, inspect_package as core_inspect_package},
+    package::{
+        create_verified_package_replacing, inspect_package as core_inspect_package,
+        inspect_with_progress,
+    },
     planner::{
-        build_restore_plan_with_options as core_build_restore_plan, workspace_relative_parts,
+        build_restore_plan_with_progress as core_build_restore_plan, workspace_relative_parts,
         RestorePlanningOptions,
     },
     restore::{
-        apply_restore_by_id_observed, list_transaction_history as core_list_transaction_history,
-        rollback as core_rollback, transaction_summary as core_transaction_summary,
+        apply_restore_by_id_with_progress,
+        list_transaction_history as core_list_transaction_history, rollback as core_rollback,
+        transaction_summary as core_transaction_summary,
     },
 };
 use crate::support::{self, models::*, SupportService};
@@ -594,6 +599,7 @@ pub async fn remember_export_package(
 
 #[tauri::command]
 pub async fn inspect_package(
+    on_progress: tauri::ipc::Channel<ImportProgress>,
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, WorkflowState>,
@@ -618,7 +624,11 @@ pub async fn inspect_package(
                 "selected package must use the .rehome extension",
             ));
         }
-        let preview = core_inspect_package(&path)?;
+        let mut send = |event| {
+            let _ = on_progress.send(event);
+        };
+        let mut progress = ImportReporter::new(&mut send);
+        let preview = inspect_with_progress(&path, &mut progress)?.preview;
         support::capture_package(snapshot, &preview);
         let selection_id = state.grant_inspected_package(path, preview.archive_hash.clone())?;
         Ok(Some(InspectedPackage {
@@ -631,26 +641,30 @@ pub async fn inspect_package(
 
 #[tauri::command]
 pub async fn build_restore_plan(
+    on_progress: tauri::ipc::Channel<ImportProgress>,
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, WorkflowState>,
     request: BuildRestorePlanRequest,
 ) -> Result<Option<BuildRestorePlanResponse>, SupportFailure> {
     let state = state.inner().clone();
-    run_supported(
-        Stage::Plan,
-        state.support.clone(),
-        move |snapshot| match request {
+    run_supported(Stage::Plan, state.support.clone(), move |snapshot| {
+        let mut send = |event| {
+            let _ = on_progress.send(event);
+        };
+        let mut progress = ImportReporter::new(&mut send);
+        match request {
             BuildRestorePlanRequest::SelectDestinations {
                 package_selection_id,
                 reuse_saved_mappings,
             } => {
                 snapshot.stage = Stage::Destinations;
+                progress.step(ImportStep::Mapping);
                 let package_path = state.resolve_package(package_selection_id)?;
-                let package = core_inspect_package(&package_path)?;
+                let package = inspect_with_progress(&package_path, &mut progress)?.preview;
                 support::capture_package(snapshot, &package);
                 state.validate_package_grant(package_selection_id, &package.archive_hash)?;
-                let inventory = core_discover_codex(None)?;
+                let inventory = crate::core::discovery::discover_for_import(&mut progress)?;
                 snapshot.codex_home = Some(inventory.codex_home.clone());
                 let session_only = package.manifest.mode == PackageMode::SessionsOnly;
                 let backup_root = managed_backup_root()?;
@@ -669,6 +683,7 @@ pub async fn build_restore_plan(
                             &backup_root,
                             reuse_saved_mappings,
                             |project, previous| {
+                                progress.begin(ImportStage::ChoosingFolder, 0);
                                 let mut dialog = app.dialog().file().set_parent(&window).set_title(
                                     format!("为「{}」选择本机已有的项目目录", project.name),
                                 );
@@ -688,6 +703,7 @@ pub async fn build_restore_plan(
                 let projects_root = if session_only || package.manifest.projects.is_empty() {
                     default_unused_projects_root(&inventory.codex_home)?
                 } else {
+                    progress.begin(ImportStage::ChoosingFolder, 0);
                     let Some(projects) = app
                         .dialog()
                         .file()
@@ -721,6 +737,7 @@ pub async fn build_restore_plan(
                 copy_conflicting_conversations,
             } => {
                 let package_path = state.resolve_package(package_selection_id)?;
+                progress.step(ImportStep::Preview);
                 let RestoreLocationGrant {
                     projects_root,
                     backup_root,
@@ -728,10 +745,10 @@ pub async fn build_restore_plan(
                     ..
                 } = state
                     .resolve_restore_locations(package_selection_id, destination_selection_id)?;
-                let package = core_inspect_package(&package_path)?;
+                let package = inspect_with_progress(&package_path, &mut progress)?.preview;
                 support::capture_package(snapshot, &package);
                 state.validate_package_grant(package_selection_id, &package.archive_hash)?;
-                let inventory = core_discover_codex(None)?;
+                let inventory = crate::core::discovery::discover_for_import(&mut progress)?;
                 snapshot.codex_home = Some(inventory.codex_home.clone());
                 let configuration_differences =
                     package
@@ -763,6 +780,7 @@ pub async fn build_restore_plan(
                     &projects_root,
                     conflict_resolution,
                     &options,
+                    &mut progress,
                 )?;
                 state.grant_plan(plan.plan_id, backup_root)?;
                 if let Some(grant) = state.grants().plans.get_mut(&plan.plan_id) {
@@ -777,8 +795,8 @@ pub async fn build_restore_plan(
                     configuration_differences,
                 }))
             }
-        },
-    )
+        }
+    })
     .await
 }
 
@@ -923,11 +941,18 @@ fn select_project_folders(
 
 #[tauri::command]
 pub async fn apply_restore(
+    on_progress: tauri::ipc::Channel<ImportProgress>,
     state: State<'_, WorkflowState>,
     selection: ApplyRestoreSelection,
 ) -> Result<RestoreReport, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Apply, state.support.clone(), move |snapshot| {
+        let mut send = |event| {
+            let _ = on_progress.send(event);
+        };
+        let mut progress = ImportReporter::new(&mut send);
+        progress.step(ImportStep::Preparing);
+        progress.begin(ImportStage::CheckingTarget, 0);
         let plan = crate::core::plan_store::load(selection.plan_id)?;
         ensure_codex_desktop_is_closed(&plan.target_codex_home)?;
         let claim = state.claim_plan(selection.plan_id)?;
@@ -937,7 +962,7 @@ pub async fn apply_restore(
             snapshot.counts = Some(counts.clone());
         }
         support::capture_plan(snapshot, &plan);
-        let result = apply_restore_by_id_observed(
+        let result = apply_restore_by_id_with_progress(
             selection.plan_id,
             RestoreOptions {
                 codex_closed_confirmed: selection.codex_closed_confirmed,
@@ -948,6 +973,7 @@ pub async fn apply_restore(
                 snapshot.transaction_id = Some(id);
                 snapshot.transaction_status = Some(status);
             },
+            &mut progress,
         );
         if let Ok(report) = &result {
             snapshot.verification_at_import = Some(report.verification.clone());

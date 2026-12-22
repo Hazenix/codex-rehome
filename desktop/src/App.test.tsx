@@ -445,6 +445,8 @@ describe("ReHome Desktop workflows", () => {
     ).toBeNull();
     expect(api.selectRestoreDestinations).toHaveBeenCalledWith(
       conversationOnlyPreview.selection_id,
+      false,
+      expect.any(Function),
     );
 
     await user.click(screen.getByRole("button", { name: "预览导入内容" }));
@@ -454,6 +456,7 @@ describe("ReHome Desktop workflows", () => {
       automaticLocations.selection_id,
       undefined,
       false,
+      expect.any(Function),
     );
     await user.click(screen.getByText("查看文件变更"));
     expect(await screen.findByText("codex/session_index.jsonl")).toBeVisible();
@@ -785,6 +788,7 @@ describe("ReHome Desktop workflows", () => {
       "13131313-1313-4131-8131-131313131313",
       "keep_existing",
       false,
+      expect.any(Function),
     );
     expect(
       await screen.findByText("已选择保留新电脑上的不同文件。"),
@@ -1033,6 +1037,7 @@ describe("ReHome Desktop workflows", () => {
     expect(api.applyRestore).toHaveBeenLastCalledWith(
       "fresh-plan",
       expect.any(Object),
+      expect.any(Function),
     );
   });
 

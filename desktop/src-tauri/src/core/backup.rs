@@ -1,6 +1,7 @@
 use crate::core::{
     bridge::{validate_restore_target, validate_restore_target_ancestry},
     error::{ErrorCode, RehomeError},
+    import_progress::{ImportReporter, ImportStage},
     models::{
         PendingRecovery, RecoveryStatus, RestorePlan, RollbackReport, TransactionHistory,
         TransactionSummary,
@@ -147,6 +148,7 @@ struct AppliedCheckpoint {
 pub(crate) fn prepare_transaction(
     plan: &RestorePlan,
     requested_backup_root: &Path,
+    progress: &mut ImportReporter<'_>,
 ) -> Result<PreparedTransaction, RehomeError> {
     if !requested_backup_root.is_absolute() {
         return Err(restore_failed("backup root must be an absolute local path"));
@@ -210,6 +212,7 @@ pub(crate) fn prepare_transaction(
         .map_err(|error| restore_failed(format!("could not sync backup directory: {error}")))?;
 
     let targets = mutable_targets(plan)?;
+    progress.begin(ImportStage::Backup, targets.len() as u64);
     let mut operations = Vec::with_capacity(targets.len());
     for (index, (package_source, target, expected_hash)) in targets.into_iter().enumerate() {
         let root = restore_target_root(
@@ -239,6 +242,7 @@ pub(crate) fn prepare_transaction(
             )?
         };
         operations.push(operation);
+        progress.advance(1);
     }
 
     // An existing WAL or journal is folded into the self-contained database

@@ -443,7 +443,7 @@ export default function SendPage({
     );
   if (busy)
     return (
-      <div className="page processing-page export-processing" aria-busy="true">
+      <div className="page processing-page transfer-processing" aria-busy="true">
         <h1 ref={headingRef} tabIndex={-1}>
           {t("正在创建迁移包")}
         </h1>
