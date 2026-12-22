@@ -22,7 +22,9 @@ Choose **Conversations only** on export and select the chats to carry. The resul
 - The settings comparison covers the CLI version, top-level model and provider settings in `config.toml`, enabled MCP server names, and detected skill names. Settings remain local to each computer.
 - Reopen Codex to verify that the conversations appear in the expected location and can be continued. Use synthetic conversations for rehearsals and export only authorized conversations for the actual move.
 
-Use the desktop build from this branch. The **Conversation migration edition R5** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+Use the desktop build from this branch. The **Conversation migration edition R6** label in the footer identifies a build that defaults to conversations only and skips upstream update checks. The download link above points to upstream releases.
+
+When Codex compresses or decompresses a conversation after discovery, ReHome checks the new sibling file and its conversation ID before retrying. If the original disappears without a verifiable replacement, export stops and shows the affected ID. Keep your source data, fully quit Codex and ChatGPT, and retry the export.
 
 ### Track export progress
 

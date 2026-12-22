@@ -351,7 +351,7 @@ export default function SendPage({
       // A busy profile is recoverable in place, with the same selection.
       const code = typeof caught === "object" && caught !== null && "code" in caught
         ? caught.code : null;
-      if (!includeProjectFiles && code === "codex_running") {
+      if ((!includeProjectFiles && code === "codex_running") || message.startsWith("Codex rollout unavailable for conversation ")) {
         setProfileIssue(message);
         return;
       }
@@ -418,6 +418,7 @@ export default function SendPage({
     }
   }
   const profileBusy = profileIssue?.startsWith("当前数据目录仍在使用。");
+  const missingRollout = profileIssue?.startsWith("Codex rollout unavailable for conversation ");
   const processes = profileBusy ? profileIssue?.split("\n")[1] : null;
   const summary = t(
     "{projects} 个项目 · {conversations} 个对话 · {skills} 个 Skills",
@@ -534,7 +535,8 @@ export default function SendPage({
           <div id="session-export-notice" className="inline-state status-warning export-activity" role="alert">
             <AlertTriangle aria-hidden="true" />
             <div>
-              <strong>{t(profileBusy ? "当前数据目录仍在使用。" : "暂时无法确认数据目录是否空闲。")}</strong>
+              <strong>{t(missingRollout ? "会话文件发生变化，无法确认完整内容。" : profileBusy ? "当前数据目录仍在使用。" : "暂时无法确认数据目录是否空闲。")}</strong>
+              {missingRollout && <p>{t("请完全退出 Codex 和 ChatGPT 后重试。如果同一会话仍报错，请保留源数据，按下方 ID 核对该会话。")}</p>}
               {processes && <p>{t("正在使用此目录的进程")} {processes}</p>}
               {profileBusy ? (
                 <p>{t(inventory?.source_os === "macos"

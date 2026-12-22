@@ -256,6 +256,28 @@ describe("V2 utility safeguards", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("identifies a missing rollout and keeps the same export selection for retry", async () => {
+    const user = userEvent.setup();
+    api.createPackage.mockRejectedValueOnce({
+      code: "package_invalid", message: "Codex rollout unavailable for conversation demo-id (no readable replacement): No such file or directory (os error 2)",
+      support_id: "incident",
+    }).mockResolvedValueOnce(null);
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "前往导出" }));
+    await user.click(screen.getByRole("checkbox", { name: /只迁移会话/ }));
+    await user.click(screen.getByRole("checkbox", { name: "全选迁移内容" }));
+    await user.click(screen.getByRole("button", { name: "继续" }));
+    await user.click(screen.getByRole("button", { name: "选择保存位置并创建" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("会话文件发生变化");
+    expect(alert).toHaveTextContent("demo-id");
+    expect(alert).toHaveTextContent("os error 2");
+    expect(api.prepareSupport).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "重新检查并导出" }));
+    expect(api.createPackage.mock.calls[1][0]).toEqual(api.createPackage.mock.calls[0][0]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("distinguishes a failed codex_running check from a confirmed busy profile", async () => {
     const user = userEvent.setup();
     api.createPackage.mockRejectedValueOnce({

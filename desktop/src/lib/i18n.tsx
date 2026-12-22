@@ -33,6 +33,8 @@ const english: Record<string, string> = {
   "会话迁移版": "Conversation migration edition",
   "导出前请保存工作，完全退出使用此数据目录的 Codex、ChatGPT 和相关扩展。": "Before exporting, save your work and fully quit Codex, ChatGPT and any extensions using this profile.",
   "当前数据目录仍在使用。": "This profile is still in use.",
+  "会话文件发生变化，无法确认完整内容。": "A conversation file changed. ReHome could not verify its contents.",
+  "请完全退出 Codex 和 ChatGPT 后重试。如果同一会话仍报错，请保留源数据，按下方 ID 核对该会话。": "Fully quit Codex and ChatGPT, then try again. If the same conversation fails again, keep the original data and check the conversation ID below.",
   "暂时无法确认数据目录是否空闲。": "ReHome could not check whether this profile is in use.",
   "正在使用此目录的进程": "Processes using this profile",
   "保存工作后，用 ⌘Q 完全退出正在使用此目录的 Codex 或 ChatGPT，并关闭相关终端会话和编辑器扩展。": "Save your work. Use ⌘Q to quit Codex or ChatGPT if using this profile. Close related terminal sessions and editor extensions.",

@@ -11,6 +11,7 @@ use crate::core::{
         ExclusionSummary, PackageManifest, PackageMode, PackagePreview, ProjectEntry,
     },
     paths::normalize_entry,
+    rollout::ExportSources,
     session::{metadata_string, metadata_uuid, SessionMetadata},
     session_stream::SessionPayload,
 };
@@ -133,30 +134,29 @@ fn create_package_with_overwrite(
     validate_output_path(&request.output_path, replace_existing)?;
     let (inventory, rollouts) = discover_for_export(request.codex_home.clone())?;
     let requested_ids: HashSet<_> = request.conversation_ids.iter().copied().collect();
-    let selected_archives: HashSet<_> = inventory
+    let sources = ExportSources::new(&inventory.conversation_paths);
+    let selected_archives: BTreeMap<_, _> = inventory
         .conversations
         .iter()
         .filter(|item| requested_ids.contains(&item.task_id))
-        .map(|item| item.archive_path.as_str())
+        .map(|item| (item.archive_path.as_str(), item.task_id))
         .collect();
     let selected_paths: Vec<_> = inventory
         .conversation_paths
         .iter()
-        .filter(|path| {
-            let archive = path
+        .filter_map(|path| {
+            let relative = path
                 .strip_prefix(&inventory.codex_home)
                 .ok()
-                .and_then(|relative| normalize_entry(relative).ok());
-            archive.is_some_and(|relative| {
-                selected_archives.contains(format!("codex/{relative}").as_str())
-            })
+                .and_then(|relative| normalize_entry(relative).ok())?;
+            let owner = selected_archives.get(format!("codex/{relative}").as_str())?;
+            Some((path.clone(), *owner))
         })
-        .cloned()
         .collect();
     let blocked_paths: HashSet<_> = inventory.unsupported_conversation_paths.iter().collect();
-    if let Some(path) = selected_paths
+    if let Some((path, _)) = selected_paths
         .iter()
-        .find(|path| blocked_paths.contains(*path))
+        .find(|(path, _)| blocked_paths.contains(path))
     {
         return Err(package_invalid(format!("selected compressed Codex conversation cannot be read: {}; keep the original file and repair it before exporting", path.display())));
     }
@@ -238,6 +238,7 @@ fn create_package_with_overwrite(
         let mut conversations = stage_conversations(
             ConversationSelection {
                 paths: &selected_paths,
+                sources: &sources,
                 codex_home: &request.codex_home,
                 selected_ids: &request.conversation_ids,
                 index: &index_metadata,
@@ -251,7 +252,7 @@ fn create_package_with_overwrite(
             progress,
         )?;
 
-        let layouts = rollouts.materialize(staging.path(), &conversations, progress)?;
+        let layouts = rollouts.materialize(staging.path(), &conversations, &sources, progress)?;
         for chat in &mut conversations {
             if layouts.contains_key(&chat.task_id) {
                 let path = staging.path().join(&chat.archive_path);
@@ -884,7 +885,8 @@ struct SessionIndexMetadata {
 }
 
 struct ConversationSelection<'a> {
-    paths: &'a [PathBuf],
+    paths: &'a [(PathBuf, Uuid)],
+    sources: &'a ExportSources<'a>,
     codex_home: &'a Path,
     selected_ids: &'a [Uuid],
     index: &'a SessionIndexMetadata,
@@ -1083,11 +1085,19 @@ fn stage_conversations(
     let mut candidates = BTreeMap::<Uuid, Vec<(PathBuf, Value)>>::new();
     let mut conversations = Vec::new();
 
-    for source in selection.paths {
-        let Some(session) = session_identity_from_file(source)? else {
+    for (source, owner) in selection.paths {
+        let Some(session) = selection
+            .sources
+            .read(source, *owner, session_identity_from_file)?
+        else {
             continue;
         };
         let task_id = session.task_id;
+        if task_id != *owner {
+            return Err(package_invalid(
+                "selected conversation identity changed after discovery",
+            ));
+        }
         if !selected.contains(&task_id) {
             continue;
         }
@@ -1137,7 +1147,9 @@ fn stage_conversations(
             .unwrap_or(relative);
         let archive_path = format!("codex/{}", normalize_entry(&relative)?);
         let archive_path = normalize_entry(Path::new(&archive_path))?;
-        let staged_payload = copy_conversation_to_staging(&source, staging_root, &archive_path)?;
+        let staged_payload = selection.sources.read(&source, task_id, |physical| {
+            copy_conversation_to_staging(physical, staging_root, &archive_path)
+        })?;
         let staged_session = session_identity_from_file(&staging_root.join(&archive_path))?
             .filter(|session| session.task_id == task_id)
             .ok_or_else(|| {

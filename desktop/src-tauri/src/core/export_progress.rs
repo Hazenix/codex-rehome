@@ -204,6 +204,180 @@ mod tests {
     use std::{error::Error, fs};
     use uuid::Uuid;
 
+    fn export_request(home: &std::path::Path, id: Uuid) -> CreatePackageRequest {
+        CreatePackageRequest {
+            codex_home: home.to_path_buf(),
+            source_device_id: Uuid::nil(),
+            project_paths: vec![],
+            conversation_ids: vec![id],
+            output_path: home.parent().unwrap().join("batch.rehome"),
+            skill_paths: vec![],
+            plugin_paths: vec![],
+            generated_image_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn compression_after_discovery_keeps_the_original_chat_and_archive_location(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::io::Read;
+        let temp = tempfile::tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let home = root.join(".codex");
+        let archived = home.join("archived_sessions");
+        fs::create_dir_all(&archived)?;
+        for stage in [ExportStage::Index, ExportStage::Conversations] {
+            let id = Uuid::new_v4();
+            let name = format!("rollout-{id}.jsonl");
+            let path = archived.join(&name);
+            let compressed = path.with_extension("jsonl.zst");
+            let original = format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id}}),
+                json!({"type":"response_item","payload":{"text":"keep me"}})
+            );
+            fs::write(&path, &original)?;
+            let bytes = zstd::stream::encode_all(original.as_bytes(), 3)?;
+            let request = export_request(&home, id);
+            let mut switched = false;
+            let (report, preview) = create_verified_package_replacing(
+                request,
+                Some(&[]),
+                &mut Reporter::new(&mut |event| {
+                    if event.stage == stage && !switched {
+                        fs::write(&compressed, &bytes).unwrap();
+                        fs::remove_file(&path).unwrap();
+                        switched = true;
+                    }
+                }),
+            )?;
+            assert!(switched && preview.checksum_valid);
+            assert_eq!(report.counts.conversations, 1);
+            assert_eq!(preview.manifest.conversations[0].task_id, id);
+            let mut archive = zip::ZipArchive::new(fs::File::open(report.package_path)?)?;
+            let mut body = String::new();
+            archive
+                .by_name(&format!("codex/archived_sessions/{name}"))?
+                .read_to_string(&mut body)?;
+            assert_eq!(body, original);
+            assert!(!path.exists());
+            assert_eq!(fs::read(compressed)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_unsafe_replacement_never_overwrites_a_previous_export(
+    ) -> Result<(), Box<dyn Error>> {
+        for case in ["missing", "stale", "other owner", "invalid frame"] {
+            let temp = tempfile::tempdir()?;
+            let home = temp.path().canonicalize()?.join(".codex");
+            let id = Uuid::new_v4();
+            let request = export_request(&home, id);
+            let output = request.output_path.clone();
+            fs::write(&output, b"previous successful export")?;
+            let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            let header = |owner: Uuid| {
+                format!(
+                    "{}\n",
+                    json!({"type":"session_meta","payload":{"id":owner}})
+                )
+            };
+            fs::write(&path, header(id))?;
+            let sibling = path.with_extension("jsonl.zst");
+            if case == "stale" {
+                fs::write(
+                    &sibling,
+                    zstd::stream::encode_all(header(id).as_bytes(), 3)?,
+                )?;
+            }
+            let err = create_verified_package_replacing(
+                request,
+                Some(&[]),
+                &mut Reporter::new(&mut |event| {
+                    if event.stage == ExportStage::Conversations && event.completed == 0 {
+                        if case == "other owner" {
+                            fs::write(
+                                &sibling,
+                                zstd::stream::encode_all(header(Uuid::new_v4()).as_bytes(), 3)
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        } else if case == "invalid frame" {
+                            fs::write(&sibling, b"invalid").unwrap();
+                        }
+                        fs::remove_file(&path).unwrap();
+                    }
+                }),
+            )
+            .unwrap_err();
+            assert!(err.message.contains(&id.to_string()), "{case}: {err}");
+            assert_eq!(fs::read(output)?, b"previous successful export");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_base_during_assembly_is_read_once_without_reverted_tail(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::io::Read;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?.join(".codex");
+        let id = Uuid::new_v4();
+        let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        let active = path.with_file_name(format!("rollout-{id}_{}.jsonl", Uuid::new_v4()));
+        let prefix = format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","ordinal":0,"payload":{"id":id,"history_mode":"paginated"}}),
+            json!({"type":"response_item","ordinal":1,"payload":{"text":"keep-prefix"}})
+        );
+        let base = format!(
+            "{prefix}{}\n",
+            json!({"type":"response_item","ordinal":2,"payload":{"text":"discard-tail"}})
+        );
+        fs::write(&path, &base)?;
+        let meta = json!({"type":"session_meta","ordinal":2,"payload":{"id":id,"history_mode":"paginated","history_base":{"thread_id":id,"end_ordinal_exclusive":2,"end_byte_offset":prefix.len()}}});
+        fs::write(
+            &active,
+            format!(
+                "{meta}\n{}\n",
+                json!({"type":"response_item","ordinal":3,"payload":{"text":"keep-active"}})
+            ),
+        )?;
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT);")?;
+        db.execute(
+            "INSERT INTO threads VALUES(?1,?2)",
+            (id.to_string(), active.to_string_lossy().as_ref()),
+        )?;
+        drop(db);
+        let (report, _) = create_verified_package_replacing(
+            export_request(&home, id),
+            None,
+            &mut Reporter::new(&mut |event| {
+                if event.stage == ExportStage::Merging && event.completed == 0 {
+                    fs::write(
+                        path.with_extension("jsonl.zst"),
+                        zstd::stream::encode_all(base.as_bytes(), 3).unwrap(),
+                    )
+                    .unwrap();
+                    fs::remove_file(&path).unwrap();
+                }
+            }),
+        )?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(report.package_path)?)?;
+        let mut body = String::new();
+        archive
+            .by_name(&format!("codex/sessions/rollout-{id}.jsonl"))?
+            .read_to_string(&mut body)?;
+        assert_eq!(body.matches("keep-prefix").count(), 1);
+        assert!(body.contains("keep-active"));
+        assert!(!body.contains("discard-tail"));
+        Ok(())
+    }
+
     #[test]
     fn verification_eta_accounts_for_slow_per_chat_checks() {
         let mut timing = VerificationTiming {

@@ -36,7 +36,7 @@ struct Base {
     end_byte_offset: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Segment {
     owner: Uuid,
     id: Uuid,
@@ -199,7 +199,7 @@ impl Catalog {
         false
     }
 
-    fn chain(&self, id: Uuid, selected: &HashSet<Uuid>) -> Result<Vec<Piece<'_>>, RehomeError> {
+    fn chain(&self, id: Uuid, selected: &HashSet<Uuid>) -> Result<Vec<Piece>, RehomeError> {
         let mut pieces = Vec::new();
         let mut node = self.get(id)?;
         let mut limit = None;
@@ -214,7 +214,10 @@ impl Catalog {
                     node.owner
                 )));
             }
-            pieces.push(Piece { node, limit });
+            pieces.push(Piece {
+                node: node.clone(),
+                limit,
+            });
             let Some(base) = node.base else { break };
             let parent = self.get(base.thread_id)?;
             if parent.owner != node.owner {
@@ -241,8 +244,8 @@ impl Catalog {
     }
 }
 
-struct Piece<'a> {
-    node: &'a Segment,
+struct Piece {
+    node: Segment,
     limit: Option<Base>,
 }
 
@@ -273,6 +276,7 @@ impl Catalog {
         &self,
         staging: &Path,
         chats: &[ConversationEntry],
+        sources: &rollout::ExportSources<'_>,
         progress: &mut Reporter<'_>,
     ) -> Result<Layouts, RehomeError> {
         let paths: HashMap<_, _> = chats
@@ -321,7 +325,9 @@ impl Catalog {
                         continue;
                     }
                     let Some(limit) = part.limit else { continue };
-                    verify_boundary(part.node, limit)?;
+                    sources.read(&part.node.path, part.node.owner, |path| {
+                        verify_boundary(path, limit)
+                    })?;
                     let (cut, translated) = match layouts.get(&parent) {
                         None if part.node.id == parent => {
                             (limit.end_ordinal_exclusive, limit.end_ordinal_exclusive)
@@ -352,7 +358,28 @@ impl Catalog {
                     break;
                 }
             }
-            let layout = assemble(&paths[&owner], owner, &pieces, skip_to, inherited)?;
+            // A failed assembly never publishes its temporary output. Restart
+            // just this chain once, so no partially written prefix is appended twice.
+            let build =
+                |parts: &[Piece]| assemble(&paths[&owner], owner, parts, skip_to, inherited);
+            let layout = match build(&pieces) {
+                Err(error) if error.code == ErrorCode::PackageInvalid => {
+                    let mut changed = false;
+                    for piece in &mut pieces {
+                        if let Some(path) =
+                            sources.replacement(&piece.node.path, piece.node.owner)?
+                        {
+                            piece.node.path = path;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        return Err(error);
+                    }
+                    build(&pieces)?
+                }
+                result => result?,
+            };
             layouts.insert(owner, layout);
             progress.advance(1);
         }
@@ -360,9 +387,9 @@ impl Catalog {
     }
 }
 
-fn verify_boundary(node: &Segment, limit: Base) -> Result<(), RehomeError> {
+fn verify_boundary(path: &Path, limit: Base) -> Result<(), RehomeError> {
     if prefix_offset(
-        rollout::open(&node.path).map_err(invalid)?,
+        rollout::open(path).map_err(invalid)?,
         limit.end_ordinal_exclusive,
     )? != limit.end_byte_offset
     {
@@ -376,7 +403,7 @@ fn verify_boundary(node: &Segment, limit: Base) -> Result<(), RehomeError> {
 fn assemble(
     staged: &Path,
     owner: Uuid,
-    pieces: &[Piece<'_>],
+    pieces: &[Piece],
     skip_to: u64,
     inherited: Option<Base>,
 ) -> Result<Layout, RehomeError> {
@@ -446,15 +473,15 @@ fn assemble(
 
 fn append_visible_records(
     writer: &mut impl Write,
-    part: &Piece<'_>,
+    part: &Piece,
     owner: Uuid,
     skip_to: u64,
     next: &mut u64,
 ) -> Result<Span, RehomeError> {
-    let node = part.node;
+    let node = &part.node;
     let before = super::package::source_fingerprint(&node.path)?;
     if let Some(limit) = part.limit {
-        verify_boundary(node, limit)?;
+        verify_boundary(&node.path, limit)?;
     }
     let bound = part.limit.map_or(u64::MAX, |base| base.end_byte_offset);
     let mut input = rollout::open(&node.path).map_err(invalid)?.take(bound);

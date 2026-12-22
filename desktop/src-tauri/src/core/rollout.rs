@@ -1,9 +1,86 @@
-use super::session::{parse_session_metadata, SessionMetadata};
-use std::{
-    fs::File,
-    io::{self, BufRead, BufReader, Read},
-    path::Path,
+use super::{
+    error::{ErrorCode, RehomeError},
+    session::{parse_session_metadata, SessionMetadata},
 };
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+/// Codex can compress a rollout between discovery and copying. Only trust a
+/// newly published sibling. A sibling present at discovery may be stale.
+pub(super) struct ExportSources<'a> {
+    discovered: HashSet<&'a Path>,
+}
+
+impl<'a> ExportSources<'a> {
+    pub fn new(paths: &'a [PathBuf]) -> Self {
+        Self {
+            discovered: paths.iter().map(PathBuf::as_path).collect(),
+        }
+    }
+
+    pub fn read<T>(
+        &self,
+        path: &Path,
+        owner: Uuid,
+        mut read: impl FnMut(&Path) -> Result<T, RehomeError>,
+    ) -> Result<T, RehomeError> {
+        match read(path) {
+            Err(error) if error.code == ErrorCode::PackageInvalid => {
+                let Some(next) = self.replacement(path, owner)? else {
+                    return Err(error);
+                };
+                read(&next)
+            }
+            result => result,
+        }
+    }
+
+    pub fn replacement(&self, path: &Path, owner: Uuid) -> Result<Option<PathBuf>, RehomeError> {
+        let Err(error) = fs::symlink_metadata(path) else {
+            return Ok(None);
+        };
+        if error.kind() != io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        let unavailable = |reason: &str| {
+            RehomeError::new(
+                ErrorCode::PackageInvalid,
+                format!("Codex rollout unavailable for conversation {owner} ({reason}): {error}"),
+            )
+        };
+        let sibling = if is_compressed(path) {
+            path.with_extension("")
+        } else {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".zst");
+            PathBuf::from(name)
+        };
+        if self.discovered.contains(sibling.as_path()) {
+            return Err(unavailable("pre-existing sibling may be stale"));
+        }
+        let info =
+            fs::symlink_metadata(&sibling).map_err(|_| unavailable("no readable replacement"))?;
+        if !info.is_file()
+            || info.file_type().is_symlink()
+            || sibling.canonicalize().ok().as_deref() != Some(sibling.as_path())
+        {
+            return Err(unavailable("unsafe replacement path"));
+        }
+        if metadata(&sibling)
+            .ok()
+            .flatten()
+            .is_none_or(|session| session.task_id != owner)
+        {
+            return Err(unavailable("replacement identity could not be verified"));
+        }
+        Ok(Some(sibling))
+    }
+}
 
 /// The first delimited UUID is the session ID; later UUIDs identify segments.
 /// Return its position too so conflict copies retain only the timestamp prefix.

@@ -5,8 +5,8 @@ use super::{
     export_progress::{ExportStage, Reporter},
     models::ConversationEntry,
     segments::{Layouts, Span},
-    session::session_metadata_from_value,
-    session_stream::{visit_jsonl, MAX_RECORD_BYTES},
+    session::{metadata_uuid, session_metadata_from_value},
+    session_stream::{prefix_offset, visit_jsonl, MAX_RECORD_BYTES},
 };
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -143,21 +143,41 @@ pub(super) fn stage_with_layouts(
         }
         let path = safe_staged_rollout(staging, &chat.archive_path)?;
         let mut paginated = false;
+        let mut inline_parent = None;
+        let mut record_number = 0;
         let mut has_local_turn = false;
         let mut has_realtime = false;
         visit_jsonl(File::open(&path).map_err(invalid)?, |_, value| {
+            record_number += 1;
             if let Some(metadata) = (value.get("type").and_then(Value::as_str)
                 == Some("session_meta"))
             .then(|| session_metadata_from_value(value.clone()))
             .flatten()
             {
+                let is_paginated = metadata.fields["history_mode"] == "paginated";
+                // A self-contained Codex fork can embed its parent's original
+                // header immediately after its own. It never changes ownership.
+                if record_number == 2
+                    && value["ordinal"] == 1
+                    && is_paginated
+                    && inline_parent == Some(metadata.task_id)
+                {
+                    return Ok(());
+                }
                 if metadata.task_id != chat.task_id {
                     return Err(invalid(
                         "selected rollout identity does not match its conversation",
                     ));
                 }
-                paginated = metadata.fields.get("history_mode").and_then(Value::as_str)
-                    == Some("paginated");
+                paginated = is_paginated;
+                if record_number == 1
+                    && value["ordinal"] == 0
+                    && paginated
+                    && metadata.fields["history_base"].is_null()
+                    && metadata.fields["forked_from_ordinal_exclusive"].is_null()
+                {
+                    inline_parent = metadata_uuid(&metadata.fields, &["forked_from_id"]);
+                }
             }
             if requires_projection(value) {
                 if value.get("type").and_then(Value::as_str) == Some("realtime_item") {
@@ -233,7 +253,7 @@ pub(super) fn stage_with_layouts(
                 }),
             )?;
         } else {
-            validate_projection(&db, &chat)?;
+            let projection = validate_projection(&db, &chat)?;
             write_rows(
                 &db,
                 &mut writer,
@@ -242,6 +262,11 @@ pub(super) fn stage_with_layouts(
                 has_client_turn_id,
                 &mut interrupted,
             )?;
+            if let Some((offset, ordinal)) = projection {
+                writer.record("thread_history_projection_state", chat.id, &json!({
+                    "thread_id":chat.id, "next_rollout_byte_offset":offset, "next_rollout_ordinal":ordinal
+                }))?;
+            }
         }
         progress.advance(1);
     }
@@ -353,7 +378,7 @@ fn write_rows(
     let projection_end = span.map(|part| validate_span(db, part)).transpose()?;
     let source = span.map_or(owner, |part| part.id);
     for &(table, required) in TABLES {
-        if span.is_some() && table == "thread_history_projection_state" {
+        if table == "thread_history_projection_state" {
             continue;
         }
         let mut columns = required.to_vec();
@@ -487,12 +512,16 @@ pub(super) fn validate_schema(db: &Connection) -> Result<bool, RehomeError> {
     Ok(has_client_turn_id)
 }
 
-fn validate_projection(db: &Connection, chat: &SelectedHistory) -> Result<(), RehomeError> {
+fn validate_projection(
+    db: &Connection,
+    chat: &SelectedHistory,
+) -> Result<Option<(u64, u64)>, RehomeError> {
     let projection: Option<(i64, i64)> = db.query_row(
         "SELECT next_rollout_byte_offset,next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id=?1",
         [chat.id.to_string()], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional().map_err(invalid)?;
     let rollout_bytes = fs::metadata(&chat.rollout_path).map_err(invalid)?.len();
+    let mut cursor = None;
     if let Some((offset, ordinal)) = projection {
         if offset < 0 || ordinal < 0 || offset as u64 > rollout_bytes {
             return Err(invalid(format!(
@@ -500,9 +529,36 @@ fn validate_projection(db: &Connection, chat: &SelectedHistory) -> Result<(), Re
                 chat.id
             )));
         }
-        if (chat.has_local_turn || chat.has_realtime) && offset as u64 != rollout_bytes {
-            return Err(invalid(format!("projection is incomplete for persisted conversation {}; finish reading its history in the source Codex before exporting", chat.id)));
+        let mut next = ordinal as u64;
+        if offset as u64 != rollout_bytes {
+            // Codex sometimes appends settings after the last projected record.
+            // Only advance the packaged cursor over a verified settings-only tail.
+            let incomplete = || {
+                invalid(format!("projection is incomplete for persisted conversation {}; finish reading its history in the source Codex before exporting", chat.id))
+            };
+            let mut file = File::open(&chat.rollout_path).map_err(invalid)?;
+            if next == 0 || prefix_offset(&mut file, next)? != offset as u64 {
+                return Err(incomplete());
+            }
+            file.seek(SeekFrom::Start(offset as u64)).map_err(invalid)?;
+            visit_jsonl(file, |_, record| {
+                let payload = &record["payload"];
+                if record["ordinal"].as_u64() != Some(next)
+                    || record["type"] != "event_msg"
+                    || payload["type"] != "thread_settings_applied"
+                    || metadata_uuid(payload, &["thread_id"]) != Some(chat.id)
+                    || !payload["thread_settings"].is_object()
+                {
+                    return Err(incomplete());
+                }
+                next = next.checked_add(1).ok_or_else(incomplete)?;
+                Ok(())
+            })?;
+            if next == ordinal as u64 {
+                return Err(incomplete());
+            }
         }
+        cursor = Some((rollout_bytes, next));
     } else if chat.has_local_turn || chat.has_realtime {
         return Err(invalid(format!("projection is missing for persisted conversation {}; preserve the source history and repair it in Codex before exporting", chat.id)));
     }
@@ -536,7 +592,7 @@ fn validate_projection(db: &Connection, chat: &SelectedHistory) -> Result<(), Re
             )));
         }
     }
-    Ok(())
+    Ok(cursor)
 }
 
 fn sql_value(value: ValueRef<'_>) -> Result<Value, RehomeError> {
@@ -651,6 +707,72 @@ mod tests {
             classification: None,
         }];
         (root, home, staging, chats)
+    }
+
+    #[test]
+    fn inline_fork_accepts_only_the_declared_parent_as_its_second_header() {
+        for valid in [true, false] {
+            let (_root, home, staging, chats) = fixture();
+            let parent = Uuid::new_v4();
+            let owner = chats[0].task_id;
+            let header = json!({"ordinal":0,"type":"session_meta","payload":{"id":owner,"history_mode":"paginated","forked_from_id":parent}});
+            let inherited = json!({"ordinal":1,"type":"session_meta","payload":{"id":if valid {parent} else {Uuid::new_v4()},"history_mode":"paginated"}});
+            let bytes = format!("{header}\n{inherited}\n");
+            fs::write(staging.join(&chats[0].archive_path), &bytes).unwrap();
+            let db = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+            db.execute(
+                "UPDATE thread_history_projection_state SET next_rollout_byte_offset=?1",
+                [bytes.len() as i64],
+            )
+            .unwrap();
+            drop(db);
+            let result = stage(&home, &staging, &chats);
+            if valid {
+                result.unwrap().unwrap();
+                let history = fs::read_to_string(staging.join(HISTORY_SOURCE)).unwrap();
+                assert!(history.contains(&owner.to_string()));
+                assert!(!history.contains(&parent.to_string()));
+            } else {
+                assert!(result.unwrap_err().message.contains("identity"));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_only_tail_advances_the_exported_cursor_without_changing_source() {
+        let (_root, home, staging, chats) = fixture();
+        let owner = chats[0].task_id;
+        let header = json!({"ordinal":0,"type":"session_meta","payload":{"id":owner,"history_mode":"paginated"}});
+        let aborted = json!({"ordinal":1,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":null}});
+        let settings = json!({"ordinal":2,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":owner,"thread_settings":{}}});
+        let prefix = format!("{header}\n{aborted}\n");
+        let bytes = format!("{prefix}{settings}\n");
+        fs::write(staging.join(&chats[0].archive_path), &bytes).unwrap();
+        let database = home.join("thread_history_1.sqlite");
+        let db = Connection::open(&database).unwrap();
+        db.execute_batch("DELETE FROM thread_turns; DELETE FROM thread_items;")
+            .unwrap();
+        db.execute(
+            "UPDATE thread_history_projection_state SET next_rollout_byte_offset=?1",
+            [prefix.len() as i64],
+        )
+        .unwrap();
+        drop(db);
+        stage(&home, &staging, &chats).unwrap().unwrap();
+        let row: Value =
+            serde_json::from_slice(&fs::read(staging.join(HISTORY_SOURCE)).unwrap()).unwrap();
+        assert_eq!(row["columns"]["next_rollout_ordinal"], 3);
+        assert_eq!(row["columns"]["next_rollout_byte_offset"], bytes.len());
+        let db = Connection::open(&database).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT next_rollout_ordinal FROM thread_history_projection_state",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
     }
 
     #[test]
